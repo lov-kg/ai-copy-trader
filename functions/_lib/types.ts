@@ -29,7 +29,7 @@ export interface Env {
   DASHBOARD_PASSWORD?: string;
   /** Google AI Studio key for the Gemini REST API. */
   GEMINI_API_KEY?: string;
-  /** Defaults to gemini-2.5-flash. */
+  /** Defaults to gemini-3.5-flash-lite. */
   GEMINI_MODEL?: string;
   /** Optional override of the Gemini API origin (proxy/gateway/testing). */
   GEMINI_BASE_URL?: string;

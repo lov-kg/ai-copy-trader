@@ -19,40 +19,23 @@ Rules:
 
 Return JSON only.`;
 
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+
 const GEMINI_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
-    action: { type: "STRING", enum: ["BUY", "SELL", "CLOSE", "MODIFY", "NONE"] },
-    symbol: { type: "STRING", nullable: true },
-    entry: { type: "NUMBER", nullable: true },
-    sl: { type: "NUMBER", nullable: true },
-    tp: { type: "NUMBER", nullable: true },
-    ticket: { type: "STRING", nullable: true },
-    confidence: { type: "INTEGER" },
+    action: { type: "STRING" },
+    symbol: { type: "STRING" },
+    entry: { type: "NUMBER" },
+    sl: { type: "NUMBER" },
+    tp: { type: "NUMBER" },
+    ticket: { type: "STRING" },
+    confidence: { type: "NUMBER" },
     approved: { type: "BOOLEAN" },
     reason: { type: "STRING" },
   },
   required: ["action", "confidence", "approved", "reason"],
-  propertyOrdering: [
-    "action",
-    "symbol",
-    "entry",
-    "sl",
-    "tp",
-    "ticket",
-    "confidence",
-    "approved",
-    "reason",
-  ],
 };
-
-interface GeminiGenerationConfig {
-  temperature: number;
-  maxOutputTokens: number;
-  responseMimeType: string;
-  responseSchema: unknown;
-  thinkingConfig?: { thinkingBudget: number };
-}
 
 interface GeminiResponse {
   candidates?: Array<{
@@ -90,6 +73,30 @@ function buildGeminiPrompt(input: {
 function stripJsonFences(text: string): string {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
   return (fenced ? fenced[1] : text).trim();
+}
+
+function geminiModel(env: Env): string {
+  return ((env.GEMINI_MODEL ?? "").trim() || DEFAULT_GEMINI_MODEL).replace(/^models\//, "");
+}
+
+function geminiEndpoint(baseUrl: string | undefined, model: string): string {
+  const base = ((baseUrl ?? "").trim() || "https://generativelanguage.googleapis.com")
+    .replace(/\/+$/, "")
+    .replace(/\/v1beta\/models$/i, "")
+    .replace(/\/v1beta$/i, "");
+  return `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+}
+
+async function geminiErrorDetail(res: Response): Promise<string> {
+  const body = await res.text();
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: unknown } };
+    const message = typeof parsed.error?.message === "string" ? parsed.error.message.trim() : "";
+    if (message) return message.slice(0, 500);
+  } catch {
+    // Fall through to the raw response body.
+  }
+  return body.trim().slice(0, 500) || "empty response body";
 }
 
 function coerceAiIntent(raw: unknown): Intent | null {
@@ -130,21 +137,19 @@ export async function geminiInterpret(
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) return { intent: null, error: "GEMINI_API_KEY is not configured" };
 
-  const model = (env.GEMINI_MODEL ?? "gemini-3.5-flash-lite").trim() || "gemini-3.5-flash-lite";
-  const apiBase = (env.GEMINI_BASE_URL ?? "https://generativelanguage.googleapis.com/v1beta/models/$").replace(
-    /\/+$/,
-    "",
-  );
-  const url = `${apiBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const model = geminiModel(env);
+  const url = geminiEndpoint(env.GEMINI_BASE_URL, model);
 
-  const generationConfig: GeminiGenerationConfig = {
-    temperature: 0,
-    maxOutputTokens: 1024,
+  // Gemini rejects deprecated/legacy sampling fields on newer models. Keep the
+  // config minimal and let the prompt control the output shape.
+  const generationConfig = {
     responseMimeType: "application/json",
     responseSchema: GEMINI_RESPONSE_SCHEMA,
   };
-  // Thinking off keeps latency (and cost) low. Only Flash models allow budget 0.
-  if (/flash/i.test(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+
+  const contents = [
+    { role: "user" as const, parts: [{ text: buildGeminiPrompt(input) }] },
+  ];
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
@@ -158,18 +163,18 @@ export async function geminiInterpret(
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents: [{ role: "user", parts: [{ text: buildGeminiPrompt(input) }] }],
+        contents,
         generationConfig,
       }),
       signal: controller.signal,
     });
 
     if (!res.ok) {
-      const detail = (await res.text()).slice(0, 300);
+      const detail = await geminiErrorDetail(res);
       console.error(
         JSON.stringify({ event: "gemini_http_error", status: res.status, detail }),
       );
-      return { intent: null, error: `Gemini HTTP ${res.status}` };
+      return { intent: null, error: `Gemini HTTP ${res.status}: ${detail}` };
     }
 
     const data = (await res.json()) as GeminiResponse;

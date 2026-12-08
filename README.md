@@ -86,7 +86,7 @@ npx wrangler d1 execute ai-copy-trader-db --remote --file ./schema.sql
    - `WEBHOOK_SECRET` — machine secret used by the webhook producer and the MT5 EA.
    - `DASHBOARD_PASSWORD` — the password you type into the dashboard.
    - `GEMINI_API_KEY` — Google AI Studio key.
-   - Optional: `GEMINI_MODEL` (default `gemini-2.5-flash`), `GEMINI_BASE_URL`,
+   - Optional: `GEMINI_MODEL` (default `gemini-3.5-flash-lite`), `GEMINI_BASE_URL`,
      `ALLOWED_ORIGINS` (default `*`; same-origin deployment does not need it),
      `ENVIRONMENT`.
 
