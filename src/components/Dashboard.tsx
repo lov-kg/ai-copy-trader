@@ -1,0 +1,925 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  Clock3,
+  Link2,
+  Lock,
+  LogOut,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  Send,
+  Settings2,
+  Shield,
+  ShieldAlert,
+  Wifi,
+  WifiOff,
+  X,
+  Zap,
+} from "lucide-react";
+import {
+  ApiError,
+  type DashboardPayload,
+  type Settings,
+  type SettingsPatch,
+  type SignalRow,
+  type TradeRow,
+  getDashboard,
+  postSettings,
+  postTestWebhook,
+} from "@/lib/api";
+import { clearConfig, loadConfig, saveConfig } from "@/lib/storage";
+
+type Conn = "disconnected" | "connecting" | "connected" | "error";
+
+const POLL_MS = 5000;
+
+const DEFAULT_SETTINGS: Settings = {
+  is_paused: false,
+  risk_mode: "FIXED",
+  fixed_lot: 0.01,
+  risk_percent: 1,
+  max_open_trades: 5,
+  ai_filter_enabled: true,
+  min_rr_ratio: 1.5,
+  allowed_symbols: ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD"],
+  symbol_suffix: "",
+  updated_at: "",
+};
+
+function fmtTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
+function fmtNum(n: number | null | undefined, digits = 2): string {
+  if (n === null || n === undefined || Number.isNaN(n)) return "—";
+  return Number(n).toLocaleString(undefined, {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: digits,
+  });
+}
+
+function badgeClass(kind: string): string {
+  const k = kind.toUpperCase();
+  if (k === "APPROVED" || k === "OPEN" || k === "OK" || k === "CONNECTED")
+    return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+  if (k === "REJECTED" || k === "ERROR" || k === "FAILED")
+    return "bg-rose-500/15 text-rose-300 border-rose-500/30";
+  if (k === "PENDING" || k === "SKIPPED" || k === "PAUSED")
+    return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+  if (k === "CLOSED")
+    return "bg-slate-500/15 text-slate-300 border-slate-500/30";
+  return "bg-sky-500/15 text-sky-300 border-sky-500/30";
+}
+
+function Badge({ value }: { value: string }) {
+  return (
+    <span
+      className={`inline-flex items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide ${badgeClass(
+        value,
+      )}`}
+    >
+      {value}
+    </span>
+  );
+}
+
+function StatCard({
+  title,
+  value,
+  sub,
+  icon,
+  tone = "sky",
+}: {
+  title: string;
+  value: string;
+  sub: string;
+  icon: React.ReactNode;
+  tone?: "sky" | "mint" | "amber" | "rose";
+}) {
+  const toneMap = {
+    sky: "text-sky bg-sky/10 border-sky/20",
+    mint: "text-emerald-300 bg-emerald-400/10 border-emerald-400/20",
+    amber: "text-amber-300 bg-amber-400/10 border-amber-400/20",
+    rose: "text-rose-300 bg-rose-400/10 border-rose-400/20",
+  } as const;
+  return (
+    <div className="panel p-5">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{title}</p>
+          <p className="mt-2 text-3xl font-bold tracking-tight text-white">{value}</p>
+          <p className="mt-2 text-xs text-slate-400">{sub}</p>
+        </div>
+        <div className={`rounded-xl border p-3 ${toneMap[tone]}`}>{icon}</div>
+      </div>
+    </div>
+  );
+}
+
+function Modal({
+  title,
+  onClose,
+  children,
+  wide,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+  wide?: boolean;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+      <div className={`panel w-full ${wide ? "max-w-2xl" : "max-w-lg"} max-h-[90vh] overflow-auto p-6`}>
+        <div className="mb-5 flex items-center justify-between gap-4">
+          <h2 className="text-lg font-semibold text-white">{title}</h2>
+          <button onClick={onClose} className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white">
+            <X size={18} />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function parseSymbolsInput(v: string): string[] {
+  return Array.from(
+    new Set(
+      v
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().toUpperCase().replace(/[^A-Z0-9]/g, ""))
+        .filter(Boolean),
+    ),
+  );
+}
+
+export default function Dashboard() {
+  // Config / auth
+  const [dashboardPassword, setDashboardPassword] = useState("");
+  const [webhookSecret, setWebhookSecret] = useState("");
+  const [unlocked, setUnlocked] = useState(false);
+  const [loginError, setLoginError] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+
+  // Live data
+  const [conn, setConn] = useState<Conn>("disconnected");
+  const [payload, setPayload] = useState<DashboardPayload | null>(null);
+  const [lastSync, setLastSync] = useState<Date | null>(null);
+  const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // UI state
+  const [showUrlModal, setShowUrlModal] = useState(false);
+  const [showTestModal, setShowTestModal] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [killBusy, setKillBusy] = useState(false);
+
+  // Settings form
+  const [draft, setDraft] = useState<Settings>(DEFAULT_SETTINGS);
+  const [symbolsText, setSymbolsText] = useState(DEFAULT_SETTINGS.allowed_symbols.join(", "));
+  const dirtyRef = useRef(false);
+  const setDirty = useCallback((v: boolean) => {
+    dirtyRef.current = v;
+  }, []);
+
+  // Test signal form
+  const [testText, setTestText] = useState("XAUUSD BUY NOW 2655 SL 2648 TP 2675");
+  const [testBusy, setTestBusy] = useState(false);
+  const [testResult, setTestResult] = useState<string>("");
+
+  // Load saved config
+  useEffect(() => {
+    const cfg = loadConfig();
+    setDashboardPassword(cfg.dashboardPassword);
+    setWebhookSecret(cfg.webhookSecret);
+    if (cfg.dashboardPassword) {
+      // Attempt auto-unlock (the first fetch validates the password).
+      setUnlocked(true);
+    }
+  }, []);
+
+  const applyPayload = useCallback((data: DashboardPayload) => {
+    setPayload(data);
+    // Don't clobber in-progress edits during auto-refresh.
+    if (!dirtyRef.current) {
+      setDraft(data.settings);
+      setSymbolsText((data.settings.allowed_symbols || []).join(", "));
+    }
+    setLastSync(new Date());
+    setConn("connected");
+  }, []);
+
+  const refresh = useCallback(
+    async (silent = false) => {
+      if (!dashboardPassword) return;
+      if (!silent) setConn((c) => (c === "connected" ? c : "connecting"));
+      try {
+        const data = await getDashboard(dashboardPassword, 50);
+        applyPayload(data);
+        setBanner(null);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setConn("error");
+        if (!silent) setBanner({ kind: "err", text: msg });
+        // Bad password: force re-lock.
+        if (err instanceof ApiError && err.status === 401) {
+          setUnlocked(false);
+          setLoginError("Dashboard password was rejected by the API.");
+        }
+      }
+    },
+    [dashboardPassword, applyPayload],
+  );
+
+  // Poll when unlocked
+  useEffect(() => {
+    if (!unlocked || !dashboardPassword) return;
+    void refresh(false);
+    const id = window.setInterval(() => void refresh(true), POLL_MS);
+    return () => window.clearInterval(id);
+  }, [unlocked, dashboardPassword, refresh]);
+
+  const handleUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError("");
+    if (!dashboardPassword) {
+      setLoginError("Enter the dashboard password.");
+      return;
+    }
+    setLoginBusy(true);
+    try {
+      const data = await getDashboard(dashboardPassword, 50);
+      saveConfig({ dashboardPassword });
+      applyPayload(data);
+      setUnlocked(true);
+      setBanner({ kind: "ok", text: "Connected to the API." });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoginError(msg);
+      setConn("error");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = () => {
+    clearConfig();
+    setUnlocked(false);
+    setPayload(null);
+    setConn("disconnected");
+    setDashboardPassword("");
+    setWebhookSecret("");
+    setBanner(null);
+  };
+
+  const saveSecrets = () => {
+    saveConfig({ webhookSecret });
+    setShowUrlModal(false);
+    setBanner({ kind: "ok", text: "Secrets saved." });
+  };
+
+  const patchSettings = async (patch: SettingsPatch, okText: string) => {
+    setSettingsBusy(true);
+    try {
+      const res = await postSettings(dashboardPassword, patch);
+      setPayload((p) => (p ? { ...p, settings: res.settings } : p));
+      setDraft(res.settings);
+      setSymbolsText((res.settings.allowed_symbols || []).join(", "));
+      setDirty(false);
+      setBanner({ kind: "ok", text: okText });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBanner({ kind: "err", text: msg });
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const toggleKillSwitch = async () => {
+    if (!payload) return;
+    setKillBusy(true);
+    try {
+      await patchSettings(
+        { is_paused: !payload.settings.is_paused },
+        !payload.settings.is_paused ? "Master copy-trading PAUSED." : "Master copy-trading RESUMED.",
+      );
+    } finally {
+      setKillBusy(false);
+    }
+  };
+
+  const submitSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const symbols = parseSymbolsInput(symbolsText);
+    await patchSettings(
+      {
+        risk_mode: draft.risk_mode,
+        fixed_lot: Number(draft.fixed_lot),
+        risk_percent: Number(draft.risk_percent),
+        min_rr_ratio: Number(draft.min_rr_ratio),
+        max_open_trades: Number(draft.max_open_trades),
+        symbol_suffix: draft.symbol_suffix || "",
+        allowed_symbols: symbols,
+        ai_filter_enabled: draft.ai_filter_enabled,
+      },
+      "Settings saved.",
+    );
+  };
+
+  const runTestSignal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTestResult("");
+    if (!webhookSecret) {
+      setTestResult("Enter the WEBHOOK_SECRET (this is different from the dashboard password).");
+      return;
+    }
+    if (!testText.trim()) {
+      setTestResult("Paste a signal first.");
+      return;
+    }
+    setTestBusy(true);
+    try {
+      saveConfig({ webhookSecret });
+      const res = await postTestWebhook(webhookSecret, testText.trim());
+      setTestResult(JSON.stringify(res, null, 2));
+      // Refresh dashboard so the new signal/trade appears.
+      void refresh(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const body = err instanceof ApiError ? err.body : null;
+      setTestResult(
+        body ? `${msg}\n\n${JSON.stringify(body, null, 2)}` : msg,
+      );
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
+  const stats = payload?.stats;
+  const settings = payload?.settings || DEFAULT_SETTINGS;
+  const approvalRate = useMemo(() => {
+    if (!stats) return "—";
+    const total = (stats.approved_signals || 0) + (stats.rejected_signals || 0);
+    if (total === 0) return "—";
+    return `${((stats.approved_signals / total) * 100).toFixed(1)}%`;
+  }, [stats]);
+
+  const totalCopiedTrades = useMemo(() => {
+    if (!stats) return "—";
+    // "Copied/executed" trades = open + closed winners/losers + pending orders.
+    const n = (stats.open_trades || 0) + (stats.winning_trades || 0) + (stats.losing_trades || 0) + (stats.pending_orders || 0);
+    return String(n);
+  }, [stats]);
+
+  const riskLabel =
+    settings.risk_mode === "FIXED"
+      ? `FIXED · ${fmtNum(settings.fixed_lot, 2)} lot`
+      : `PERCENT · ${fmtNum(settings.risk_percent, 2)}%`;
+
+  // ---------- Login screen ----------
+  if (!unlocked) {
+    return (
+      <div className="min-h-screen px-4 py-10">
+        <div className="mx-auto flex min-h-[80vh] max-w-lg items-center">
+          <div className="panel w-full p-8">
+            <div className="mb-6 flex items-center gap-3">
+              <div className="rounded-xl border border-sky/30 bg-sky/10 p-3 text-sky">
+                <Shield size={22} />
+              </div>
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-400">AI Copy-Trader</p>
+                <h1 className="text-2xl font-bold text-white">Dashboard Access</h1>
+              </div>
+            </div>
+            <p className="mb-6 text-sm leading-6 text-slate-400">
+              Enter the dashboard password. It is checked by this Pages project&apos;s own
+              <code className="mx-1 text-slate-300">/api/dashboard</code>
+              function and stored locally in this browser.
+            </p>
+            <form onSubmit={handleUnlock} className="space-y-4">
+              <div>
+                <label className="label">Dashboard Password</label>
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="DASHBOARD_PASSWORD"
+                  value={dashboardPassword}
+                  onChange={(e) => setDashboardPassword(e.target.value)}
+                />
+              </div>
+              {loginError && (
+                <div className="rounded-lg border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose-200">
+                  {loginError}
+                </div>
+              )}
+              <button type="submit" className="btn-primary w-full" disabled={loginBusy}>
+                <Lock size={16} />
+                {loginBusy ? "Connecting…" : "Unlock Dashboard"}
+              </button>
+            </form>
+            <p className="mt-5 text-xs text-slate-500">
+              Full-stack Cloudflare Pages deployment: static UI plus Pages Functions and D1. Nothing else to configure.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- Main dashboard ----------
+  return (
+    <div className="min-h-screen">
+      {/* Header */}
+      <header className="sticky top-0 z-30 border-b border-line/80 bg-[#0b1220]/80 backdrop-blur">
+        <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-center gap-3">
+            <div className="rounded-xl border border-sky/30 bg-sky/10 p-2.5 text-sky">
+              <Zap size={20} />
+            </div>
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-slate-400">
+                Cloudflare Pages · D1 · Gemini
+              </p>
+              <h1 className="text-xl font-bold text-white sm:text-2xl">AI Copy-Trader Dashboard</h1>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Connection badge */}
+            <div
+              className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-semibold ${
+                conn === "connected"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : conn === "error"
+                    ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+              }`}
+            >
+              {conn === "connected" ? <Wifi size={14} /> : conn === "error" ? <WifiOff size={14} /> : <Activity size={14} />}
+              {conn === "connected" ? "Connected" : conn === "error" ? "Connection error" : conn === "connecting" ? "Connecting…" : "Disconnected"}
+            </div>
+
+            <button className="btn-muted" onClick={() => setShowUrlModal(true)} title="Webhook secret">
+              <Link2 size={15} />
+              <span className="hidden sm:inline">Secrets</span>
+            </button>
+
+            <button className="btn-muted" onClick={() => void refresh(false)} title="Refresh now">
+              <RefreshCw size={15} />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+
+            <button className="btn-muted" onClick={handleLogout} title="Lock dashboard">
+              <LogOut size={15} />
+              <span className="hidden sm:inline">Lock</span>
+            </button>
+
+            {/* Kill switch */}
+            <button
+              onClick={() => void toggleKillSwitch()}
+              disabled={killBusy || !payload}
+              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold tracking-wide transition border ${
+                settings.is_paused
+                  ? "bg-rose-500/15 text-rose-200 border-rose-500/40 hover:bg-rose-500/25"
+                  : "bg-emerald-500/15 text-emerald-200 border-emerald-500/40 hover:bg-emerald-500/25"
+              } disabled:opacity-50`}
+              title="Master kill switch (updates is_paused)"
+            >
+              {settings.is_paused ? <PauseCircle size={18} /> : <PlayCircle size={18} />}
+              {settings.is_paused ? "MASTER COPY-TRADING: PAUSED" : "MASTER COPY-TRADING: ON"}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-[1600px] space-y-6 px-4 py-6">
+        {banner && (
+          <div
+            className={`rounded-xl border px-4 py-3 text-sm ${
+              banner.kind === "ok"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                : "border-rose-500/30 bg-rose-500/10 text-rose-200"
+            }`}
+          >
+            {banner.text}
+          </div>
+        )}
+
+        {/* Stats */}
+        <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <StatCard
+            title="Total Copied Trades"
+            value={totalCopiedTrades}
+            sub="Open + pending + closed (from worker stats)"
+            icon={<Activity size={22} />}
+            tone="sky"
+          />
+          <StatCard
+            title="AI Approval Rate"
+            value={approvalRate}
+            sub={`${stats?.approved_signals ?? 0} approved / ${(stats?.approved_signals ?? 0) + (stats?.rejected_signals ?? 0)} decided`}
+            icon={<Bot size={22} />}
+            tone="mint"
+          />
+          <StatCard
+            title="Active Open Trades"
+            value={String(stats?.open_trades ?? "—")}
+            sub={`Pending queue: ${stats?.pending_orders ?? 0} · commands: ${stats?.pending_commands ?? 0}`}
+            icon={<Clock3 size={22} />}
+            tone="amber"
+          />
+          <StatCard
+            title="Current Risk Setting"
+            value={settings.risk_mode}
+            sub={riskLabel}
+            icon={<ShieldAlert size={22} />}
+            tone="rose"
+          />
+        </section>
+
+        <div className="grid gap-6 xl:grid-cols-[420px_minmax(0,1fr)]">
+          {/* Settings panel */}
+          <section className="panel p-6">
+            <div className="mb-5 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
+                  <Settings2 size={18} className="text-sky" />
+                  Risk &amp; AI Configuration
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">Updates the live settings in D1 immediately.</p>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                {settings.updated_at ? `Updated ${fmtTime(settings.updated_at)}` : ""}
+              </span>
+            </div>
+
+            <form onSubmit={submitSettings} className="space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="label">Risk Mode</label>
+                  <div className="relative">
+                    <select
+                      className="input appearance-none pr-9"
+                      value={draft.risk_mode}
+                      onChange={(e) => {
+                        setDirty(true);
+                        setDraft({ ...draft, risk_mode: e.target.value as "FIXED" | "PERCENT" });
+                      }}
+                    >
+                      <option value="FIXED">FIXED</option>
+                      <option value="PERCENT">PERCENT</option>
+                    </select>
+                    <ChevronDown size={16} className="pointer-events-none absolute right-3 top-3.5 text-slate-400" />
+                  </div>
+                </div>
+                <div>
+                  <label className="label">AI Filter</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDirty(true);
+                      setDraft({ ...draft, ai_filter_enabled: !draft.ai_filter_enabled });
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-sm font-semibold transition ${
+                      draft.ai_filter_enabled
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                        : "border-line bg-[#0c1526] text-slate-300"
+                    }`}
+                  >
+                    <span>{draft.ai_filter_enabled ? "ENABLED" : "DISABLED"}</span>
+                    <span className={`h-2.5 w-2.5 rounded-full ${draft.ai_filter_enabled ? "bg-emerald-400" : "bg-slate-500"}`} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="label">Fixed Lot Size</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="100"
+                    value={draft.fixed_lot}
+                    onChange={(e) => { setDirty(true); setDraft({ ...draft, fixed_lot: Number(e.target.value) }); }}
+                  />
+                </div>
+                <div>
+                  <label className="label">Risk % (equity)</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.1"
+                    min="0.1"
+                    max="10"
+                    value={draft.risk_percent}
+                    onChange={(e) => { setDirty(true); setDraft({ ...draft, risk_percent: Number(e.target.value) }); }}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="label">Min Risk : Reward</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="20"
+                    value={draft.min_rr_ratio}
+                    onChange={(e) => { setDirty(true); setDraft({ ...draft, min_rr_ratio: Number(e.target.value) }); }}
+                  />
+                </div>
+                <div>
+                  <label className="label">Max Open Trades</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="50"
+                    value={draft.max_open_trades}
+                    onChange={(e) => { setDirty(true); setDraft({ ...draft, max_open_trades: Number(e.target.value) }); }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="label">Symbol Suffix</label>
+                <input
+                  className="input"
+                  placeholder='e.g. "m" or ".pro" (leave empty for none)'
+                  value={draft.symbol_suffix || ""}
+                  onChange={(e) => { setDirty(true); setDraft({ ...draft, symbol_suffix: e.target.value }); }}
+                />
+                <p className="mt-1.5 text-[11px] text-slate-500">
+                  Appended to the master symbol if missing (XAUUSD → XAUUSD{draft.symbol_suffix || "m"}).
+                </p>
+              </div>
+
+              <div>
+                <label className="label">Allowed Symbols</label>
+                <textarea
+                  className="input min-h-[88px] resize-y"
+                  placeholder="XAUUSD, EURUSD, GBPUSD"
+                  value={symbolsText}
+                  onChange={(e) => { setDirty(true); setSymbolsText(e.target.value); }}
+                />
+                <p className="mt-1.5 text-[11px] text-slate-500">Comma/space separated. Master symbols only (no suffix).</p>
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button type="submit" className="btn-primary flex-1" disabled={settingsBusy}>
+                  <CheckCircle2 size={16} />
+                  {settingsBusy ? "Saving…" : "Save Settings"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-muted"
+                  onClick={() => {
+                    setDraft(settings);
+                    setSymbolsText((settings.allowed_symbols || []).join(", "));
+                    setDirty(false);
+                  }}
+                >
+                  Reset
+                </button>
+              </div>
+            </form>
+          </section>
+
+          {/* Feed */}
+          <section className="panel min-w-0 p-6">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
+                  <Activity size={18} className="text-sky" />
+                  Live AI Signal &amp; Trade Feed
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Auto-refreshes every 5 seconds. Showing latest signals and their trade outcomes.
+                </p>
+              </div>
+              <button className="btn-primary" onClick={() => setShowTestModal(true)}>
+                <Send size={15} />
+                Test Signal
+              </button>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-line">
+              <table className="min-w-full divide-y divide-line text-left text-sm">
+                <thead className="bg-[#0d1628] text-xs uppercase tracking-wider text-slate-400">
+                  <tr>
+                    <th className="px-4 py-3">Time</th>
+                    <th className="px-4 py-3">Signal</th>
+                    <th className="px-4 py-3">AI Decision</th>
+                    <th className="px-4 py-3">AI Reasoning</th>
+                    <th className="px-4 py-3">Symbol</th>
+                    <th className="px-4 py-3">Entry</th>
+                    <th className="px-4 py-3">SL / TP</th>
+                    <th className="px-4 py-3">Execution</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line/70">
+                  {(payload?.signals || []).length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
+                        No signals yet. Use <span className="text-slate-300">Test Signal</span> to send one.
+                      </td>
+                    </tr>
+                  )}
+                  {(payload?.signals || []).map((s) => (
+                    <SignalRowView key={s.id} signal={s} trades={payload?.trades || []} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <p className="mt-3 text-[11px] text-slate-500">
+              Last sync: {lastSync ? lastSync.toLocaleTimeString() : "—"} · Server time: {payload?.server_time ? fmtTime(payload.server_time) : "—"}
+            </p>
+          </section>
+        </div>
+      </main>
+
+      {/* Secrets modal */}
+      {showUrlModal && (
+        <Modal title="API Secrets" onClose={() => setShowUrlModal(false)}>
+          <div className="space-y-4">
+            <div className="rounded-lg border border-line bg-[#0c1526] px-3 py-2.5 text-[11px] leading-5 text-slate-400">
+              The dashboard and API are deployed together on this domain. All requests go to relative
+              <code className="mx-1 text-slate-300">/api/*</code> paths, so there is no URL to configure.
+            </div>
+            <div>
+              <label className="label">Webhook Secret (for Test Signal only)</label>
+              <input
+                className="input"
+                type="password"
+                value={webhookSecret}
+                onChange={(e) => setWebhookSecret(e.target.value)}
+                placeholder="WEBHOOK_SECRET (stored locally)"
+              />
+              <p className="mt-1.5 text-[11px] text-slate-500">
+                Used only by the Test Signal simulator to POST to <code>/api/webhook</code>. Not the dashboard password.
+              </p>
+            </div>
+            <div className="flex gap-3 pt-2">
+              <button className="btn-primary flex-1" onClick={saveSecrets}>Save</button>
+              <button className="btn-muted" onClick={() => setShowUrlModal(false)}>Cancel</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Test signal modal */}
+      {showTestModal && (
+        <Modal title="Test Signal Simulator" onClose={() => setShowTestModal(false)} wide>
+          <form onSubmit={runTestSignal} className="space-y-4">
+            <p className="text-sm text-slate-400">
+              Sends a raw Telegram-style signal to <code className="text-slate-200">POST /api/webhook</code> using your{" "}
+              <code className="text-slate-200">WEBHOOK_SECRET</code>. This tests the real Gemini parser + risk engine end-to-end.
+            </p>
+            <div>
+              <label className="label">Webhook Secret</label>
+              <input
+                className="input"
+                type="password"
+                value={webhookSecret}
+                onChange={(e) => setWebhookSecret(e.target.value)}
+                placeholder="WEBHOOK_SECRET"
+              />
+            </div>
+            <div>
+              <label className="label">Signal Text</label>
+              <textarea
+                className="input min-h-[120px] font-mono text-[13px]"
+                value={testText}
+                onChange={(e) => setTestText(e.target.value)}
+                placeholder={'XAUUSD BUY NOW\nEntry: 2655\nSL: 2648\nTP: 2675'}
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {[
+                "XAUUSD BUY NOW 2655 SL 2648 TP 2675",
+                "EURUSD SELL 1.0840 SL 1.0865 TP 1.0790",
+                "BTCUSD BUY 103500 SL 102800 TP 105200",
+              ].map((sample) => (
+                <button
+                  key={sample}
+                  type="button"
+                  className="rounded-full border border-line bg-[#0c1526] px-3 py-1.5 text-[11px] text-slate-300 hover:border-sky/40 hover:text-white"
+                  onClick={() => setTestText(sample)}
+                >
+                  {sample.slice(0, 28)}…
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-3">
+              <button type="submit" className="btn-primary" disabled={testBusy}>
+                <Send size={15} />
+                {testBusy ? "Sending…" : "Send to /api/webhook"}
+              </button>
+              <button type="button" className="btn-muted" onClick={() => setShowTestModal(false)}>
+                Close
+              </button>
+            </div>
+            {testResult && (
+              <div>
+                <label className="label">Response</label>
+                <pre className="max-h-72 overflow-auto rounded-xl border border-line bg-[#0a1120] p-4 text-xs leading-5 text-slate-200">
+                  {testResult}
+                </pre>
+              </div>
+            )}
+          </form>
+        </Modal>
+      )}
+
+      <footer className="mx-auto max-w-[1600px] px-4 pb-8 pt-2 text-xs text-slate-500">
+        Cloudflare Pages (static UI + Functions + D1) · same-origin /api/* · auto-refresh {POLL_MS / 1000}s
+      </footer>
+    </div>
+  );
+}
+
+function SignalRowView({ signal, trades }: { signal: SignalRow; trades: TradeRow[] }) {
+  // Find the most relevant trade for this signal (latest).
+  const trade = trades.find((t) => t.signal_id === signal.id);
+  const parsed = safeParse(signal.parsed_json);
+  const symbol = trade?.symbol || (typeof parsed?.symbol === "string" ? parsed.symbol : "—");
+  const entry = trade?.entry_price ?? parsed?.entry ?? null;
+  const sl = trade?.sl ?? parsed?.sl ?? null;
+  const tp = trade?.tp ?? parsed?.tp ?? null;
+
+  const ai =
+    signal.ai_approved === 1
+      ? "APPROVED"
+      : signal.ai_approved === 0
+        ? "REJECTED"
+        : "SKIPPED";
+  const exec = trade ? trade.status : signal.ai_approved === 0 ? "REJECTED" : "—";
+
+  return (
+    <tr className="align-top hover:bg-white/[0.02]">
+      <td className="whitespace-nowrap px-4 py-3 text-slate-300">
+        <div>{fmtTime(signal.created_at)}</div>
+        <div className="mt-1 text-[11px] text-slate-500">#{signal.id}</div>
+      </td>
+      <td className="max-w-[280px] px-4 py-3">
+        <div className="line-clamp-3 text-slate-200" title={signal.raw_text || ""}>
+          {signal.raw_text || "—"}
+        </div>
+        <div className="mt-1 text-[11px] text-slate-500">webhook</div>
+      </td>
+      <td className="px-4 py-3">
+        <Badge value={ai} />
+        {signal.confidence_score !== null && signal.confidence_score !== undefined && (
+          <div className="mt-1 text-[11px] text-slate-500">conf {fmtNum(Number(signal.confidence_score), 0)}</div>
+        )}
+      </td>
+      <td className="max-w-[320px] px-4 py-3">
+        <p className="line-clamp-4 text-xs leading-5 text-slate-300" title={signal.ai_reason || ""}>
+          {signal.ai_reason || "—"}
+        </p>
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-semibold text-white">{symbol}</td>
+      <td className="whitespace-nowrap px-4 py-3 text-slate-200">{fmtNum(numOrNull(entry), 5)}</td>
+      <td className="whitespace-nowrap px-4 py-3 text-slate-200">
+        <span className="text-rose-300">{fmtNum(numOrNull(sl), 5)}</span>
+        <span className="text-slate-500"> / </span>
+        <span className="text-emerald-300">{fmtNum(numOrNull(tp), 5)}</span>
+      </td>
+      <td className="px-4 py-3">
+        <Badge value={String(exec).toUpperCase()} />
+        {trade?.follower_ticket && (
+          <div className="mt-1 text-[11px] text-slate-500">ticket {trade.follower_ticket}</div>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+function safeParse(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function numOrNull(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
