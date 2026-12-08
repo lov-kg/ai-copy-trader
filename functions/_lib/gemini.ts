@@ -21,6 +21,15 @@ Return JSON only.`;
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 
+const FALLBACK_GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
+  "gemini-3.6-flash",
+  "gemini-2.5-flash-lite",
+];
+
+const GEMINI_RETRY_DELAY_MS = 500;
+
 const GEMINI_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
@@ -75,8 +84,21 @@ function stripJsonFences(text: string): string {
   return (fenced ? fenced[1] : text).trim();
 }
 
-function geminiModel(env: Env): string {
-  return ((env.GEMINI_MODEL ?? "").trim() || DEFAULT_GEMINI_MODEL).replace(/^models\//, "");
+function normalizeGeminiModel(value: string | undefined): string {
+  return (value ?? "").trim().replace(/^models\//, "");
+}
+
+function geminiCandidates(env: Env): string[] {
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const raw of [normalizeGeminiModel(env.GEMINI_MODEL), ...FALLBACK_GEMINI_MODELS]) {
+    const model = normalizeGeminiModel(raw);
+    const key = model.toLowerCase();
+    if (!model || seen.has(key)) continue;
+    seen.add(key);
+    models.push(model);
+  }
+  return models.length > 0 ? models : [DEFAULT_GEMINI_MODEL];
 }
 
 function geminiEndpoint(baseUrl: string | undefined, model: string): string {
@@ -97,6 +119,53 @@ async function geminiErrorDetail(res: Response): Promise<string> {
     // Fall through to the raw response body.
   }
   return body.trim().slice(0, 500) || "empty response body";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type GeminiCall =
+  | { kind: "ok"; data: GeminiResponse }
+  | { kind: "retry"; status: number; detail: string }
+  | { kind: "fail"; status: number; detail: string }
+  | { kind: "error"; aborted: boolean; message: string };
+
+async function callGeminiModel(
+  url: string,
+  apiKey: string,
+  payload: string,
+): Promise<GeminiCall> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: payload,
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const detail = await geminiErrorDetail(res);
+      const retryable = res.status === 503 || res.status === 429;
+      return retryable
+        ? { kind: "retry", status: res.status, detail }
+        : { kind: "fail", status: res.status, detail };
+    }
+
+    return { kind: "ok", data: (await res.json()) as GeminiResponse };
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === "AbortError";
+    const message = err instanceof Error ? err.message : String(err);
+    return { kind: "error", aborted, message };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function coerceAiIntent(raw: unknown): Intent | null {
@@ -137,47 +206,65 @@ export async function geminiInterpret(
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) return { intent: null, error: "GEMINI_API_KEY is not configured" };
 
-  const model = geminiModel(env);
-  const url = geminiEndpoint(env.GEMINI_BASE_URL, model);
+  const payload = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents: [{ role: "user", parts: [{ text: buildGeminiPrompt(input) }] }],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: GEMINI_RESPONSE_SCHEMA,
+    },
+  });
 
-  // Gemini rejects deprecated/legacy sampling fields on newer models. Keep the
-  // config minimal and let the prompt control the output shape.
-  const generationConfig = {
-    responseMimeType: "application/json",
-    responseSchema: GEMINI_RESPONSE_SCHEMA,
-  };
+  const models = geminiCandidates(env);
+  let lastError = "Gemini request failed";
 
-  const contents = [
-    { role: "user" as const, parts: [{ text: buildGeminiPrompt(input) }] },
-  ];
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const url = geminiEndpoint(env.GEMINI_BASE_URL, model);
+    const result = await callGeminiModel(url, apiKey, payload);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents,
-        generationConfig,
-      }),
-      signal: controller.signal,
-    });
-
-    if (!res.ok) {
-      const detail = await geminiErrorDetail(res);
+    if (result.kind === "retry") {
+      lastError = `Gemini HTTP ${result.status}: ${result.detail}`;
+      const next = models[i + 1];
+      if (next) {
+        console.error(
+          JSON.stringify({
+            event: "gemini_model_retry",
+            model,
+            status: result.status,
+            next,
+            detail: result.detail,
+          }),
+        );
+        await sleep(GEMINI_RETRY_DELAY_MS);
+        continue;
+      }
       console.error(
-        JSON.stringify({ event: "gemini_http_error", status: res.status, detail }),
+        JSON.stringify({ event: "gemini_http_error", model, status: result.status, detail: result.detail }),
       );
-      return { intent: null, error: `Gemini HTTP ${res.status}: ${detail}` };
+      return { intent: null, error: lastError };
     }
 
-    const data = (await res.json()) as GeminiResponse;
+    if (result.kind === "fail") {
+      console.error(
+        JSON.stringify({ event: "gemini_http_error", model, status: result.status, detail: result.detail }),
+      );
+      return { intent: null, error: `Gemini HTTP ${result.status}: ${result.detail}` };
+    }
+
+    if (result.kind === "error") {
+      console.error(
+        JSON.stringify({ event: "gemini_request_failed", model, message: result.message }),
+      );
+      return {
+        intent: null,
+        error: result.aborted
+          ? "Gemini request timed out"
+          : `Gemini request failed: ${result.message}`,
+      };
+    }
+
+    const data = result.data;
     if (data.promptFeedback?.blockReason) {
       return {
         intent: null,
@@ -208,15 +295,7 @@ export async function geminiInterpret(
     const intent = coerceAiIntent(parsed);
     if (!intent) return { intent: null, error: "Gemini JSON did not match the expected schema" };
     return { intent, error: null };
-  } catch (err) {
-    const isAbort = err instanceof Error && err.name === "AbortError";
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(JSON.stringify({ event: "gemini_request_failed", message }));
-    return {
-      intent: null,
-      error: isAbort ? "Gemini request timed out" : `Gemini request failed: ${message}`,
-    };
-  } finally {
-    clearTimeout(timer);
   }
+
+  return { intent: null, error: lastError };
 }
