@@ -130,8 +130,8 @@ export async function geminiInterpret(
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) return { intent: null, error: "GEMINI_API_KEY is not configured" };
 
-  const model = (env.GEMINI_MODEL ?? "gemini-2.5-flash").trim() || "gemini-2.5-flash";
-  const apiBase = (env.GEMINI_BASE_URL ?? "https://generativelanguage.googleapis.com").replace(
+  const model = (env.GEMINI_MODEL ?? "gemini-3.5-flash-lite").trim() || "gemini-3.5-flash-lite";
+  const apiBase = (env.GEMINI_BASE_URL ?? "https://generativelanguage.googleapis.com/v1beta/models/$").replace(
     /\/+$/,
     "",
   );
