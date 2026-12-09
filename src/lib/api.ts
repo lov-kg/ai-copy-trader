@@ -180,6 +180,29 @@ export async function postSettings(
   });
 }
 
+export interface ResetResult {
+  ok: boolean;
+  cleared: { signals: number; trades: number };
+  settings_reset: boolean;
+  settings: Settings;
+  server_time: string;
+}
+
+/**
+ * Erase every signal/trade and (optionally) return settings to defaults.
+ * The backend requires the literal confirmation word "RESET".
+ */
+export async function postReset(
+  dashboardPassword: string,
+  resetSettings: boolean,
+): Promise<ResetResult> {
+  return request<ResetResult>("/api/reset", {
+    method: "POST",
+    bearer: dashboardPassword,
+    body: JSON.stringify({ confirm: "RESET", reset_settings: resetSettings }),
+  });
+}
+
 export async function postTestWebhook(
   webhookSecret: string,
   text: string,

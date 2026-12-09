@@ -17,6 +17,7 @@ import {
   Settings2,
   Shield,
   ShieldAlert,
+  Trash2,
   Wifi,
   WifiOff,
   X,
@@ -30,6 +31,7 @@ import {
   type SignalRow,
   type TradeRow,
   getDashboard,
+  postReset,
   postSettings,
   postTestWebhook,
 } from "@/lib/api";
@@ -179,8 +181,15 @@ export default function Dashboard() {
   // UI state
   const [showUrlModal, setShowUrlModal] = useState(false);
   const [showTestModal, setShowTestModal] = useState(false);
+  const [showResetModal, setShowResetModal] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [killBusy, setKillBusy] = useState(false);
+
+  // Reset form
+  const [resetConfirm, setResetConfirm] = useState("");
+  const [resetSettings, setResetSettings] = useState(true);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState("");
 
   // Settings form
   const [draft, setDraft] = useState<Settings>(DEFAULT_SETTINGS);
@@ -363,6 +372,27 @@ export default function Dashboard() {
     }
   };
 
+  const runReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetError("");
+    if (resetConfirm.trim().toUpperCase() !== "RESET") {
+      setResetError("Type RESET to confirm.");
+      return;
+    }
+    setResetBusy(true);
+    try {
+      await postReset(dashboardPassword, resetSettings);
+      // Wipe local secrets/cached state and hard-reload so the page really is
+      // blank: fresh login screen, empty feed, default settings.
+      clearConfig();
+      window.location.reload();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setResetError(msg);
+      setResetBusy(false);
+    }
+  };
+
   const stats = payload?.stats;
   const settings = payload?.settings || DEFAULT_SETTINGS;
   const approvalRate = useMemo(() => {
@@ -475,6 +505,20 @@ export default function Dashboard() {
             <button className="btn-muted" onClick={() => void refresh(false)} title="Refresh now">
               <RefreshCw size={15} />
               <span className="hidden sm:inline">Refresh</span>
+            </button>
+
+            <button
+              className="btn-danger"
+              onClick={() => {
+                setResetConfirm("");
+                setResetError("");
+                setResetSettings(true);
+                setShowResetModal(true);
+              }}
+              title="Erase all signals, trades and reset settings"
+            >
+              <Trash2 size={15} />
+              <span className="hidden sm:inline">Wipe</span>
             </button>
 
             <button className="btn-muted" onClick={handleLogout} title="Lock dashboard">
@@ -841,6 +885,75 @@ export default function Dashboard() {
                 </pre>
               </div>
             )}
+          </form>
+        </Modal>
+      )}
+
+      {/* Reset modal */}
+      {showResetModal && (
+        <Modal title="Reset Everything" onClose={() => setShowResetModal(false)}>
+          <form onSubmit={runReset} className="space-y-4">
+            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm leading-6 text-rose-100">
+              <p className="flex items-center gap-2 font-semibold">
+                <Trash2 size={16} /> This permanently erases the dashboard.
+              </p>
+              <p className="mt-1 text-rose-200/80">
+                Every signal, trade and pending command in D1 will be deleted. The feed, stats and
+                PnL history reset to zero. This cannot be undone.
+              </p>
+            </div>
+
+            <label className="flex items-start gap-3 rounded-lg border border-line bg-[#0c1526] px-3 py-3 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1 h-4 w-4 accent-rose-500"
+                checked={resetSettings}
+                onChange={(e) => setResetSettings(e.target.checked)}
+              />
+              <span>
+                <span className="font-semibold text-slate-200">Also reset settings to defaults</span>
+                <span className="mt-0.5 block text-[11px] leading-5 text-slate-500">
+                  Risk mode, lots, max trades, symbols and suffix return to defaults. Master
+                  copy-trading is left PAUSED as a safety measure.
+                </span>
+              </span>
+            </label>
+
+            <div>
+              <label className="label">Type RESET to confirm</label>
+              <input
+                className="input font-mono uppercase tracking-widest"
+                value={resetConfirm}
+                onChange={(e) => setResetConfirm(e.target.value)}
+                placeholder="RESET"
+                autoFocus
+              />
+            </div>
+
+            {resetError && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
+                {resetError}
+              </div>
+            )}
+
+            <div className="flex gap-3 pt-1">
+              <button
+                type="submit"
+                className="btn-danger flex-1"
+                disabled={resetBusy || resetConfirm.trim().toUpperCase() !== "RESET"}
+              >
+                <Trash2 size={16} />
+                {resetBusy ? "Erasing…" : "Erase Everything"}
+              </button>
+              <button
+                type="button"
+                className="btn-muted"
+                onClick={() => setShowResetModal(false)}
+                disabled={resetBusy}
+              >
+                Cancel
+              </button>
+            </div>
           </form>
         </Modal>
       )}

@@ -1,0 +1,9 @@
+# WhatsApp session keys - never commit these.
+auth_info/
+
+# Local secrets
+.env
+
+# Node modules / logs
+node_modules/
+*.log

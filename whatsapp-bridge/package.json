@@ -1,0 +1,19 @@
+{
+  "name": "whatsapp-copy-trader-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Forwards WhatsApp Message Yourself signals to the Cloudflare Pages copy-trading webhook.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "latest",
+    "dotenv": "^18.0.10",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
