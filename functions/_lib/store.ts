@@ -1,4 +1,15 @@
-import type { Env, Intent, Screening, SettingsRow, TradeAction, TradeRow } from "./types";
+import type {
+  Env,
+  Intent,
+  Screening,
+  SettingsRow,
+  SymbolLevelsRow,
+  TerminalHistoryRow,
+  TerminalOrderRow,
+  TerminalPositionRow,
+  TradeAction,
+  TradeRow,
+} from "./types";
 import { TRADE_COLUMNS } from "./types";
 import { sqlNow } from "./http";
 import { resolveSymbol, symbolAllowed } from "./settings";
@@ -195,4 +206,146 @@ export async function screenIntent(
     broker_symbol: broker,
     duplicate_trade_id: duplicate,
   };
+}
+
+//+------------------------------------------------------------------+
+//| Live terminal telemetry (mirror of the MT5 terminal state)       |
+//+------------------------------------------------------------------+
+
+export async function saveSymbolLevels(
+  env: Env,
+  row: Omit<SymbolLevelsRow, "updated_at">,
+): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO symbol_levels
+       (symbol, pivot_timeframe, pp, r1, r2, r3, s1, s2, s3, buffer, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(symbol) DO UPDATE SET
+       pivot_timeframe = excluded.pivot_timeframe,
+       pp = excluded.pp, r1 = excluded.r1, r2 = excluded.r2, r3 = excluded.r3,
+       s1 = excluded.s1, s2 = excluded.s2, s3 = excluded.s3,
+       buffer = excluded.buffer, updated_at = excluded.updated_at`,
+  )
+    .bind(
+      row.symbol,
+      row.pivot_timeframe,
+      row.pp,
+      row.r1,
+      row.r2,
+      row.r3,
+      row.s1,
+      row.s2,
+      row.s3,
+      row.buffer,
+      sqlNow(),
+    )
+    .run();
+}
+
+/**
+ * Replace the entire mirrored open-position set. The EA sends a complete
+ * account-wide snapshot (all MagicNumber positions), so a full replace keeps
+ * D1 exactly in sync — closed positions simply disappear.
+ */
+export async function replaceOpenPositions(
+  env: Env,
+  rows: Array<Omit<TerminalPositionRow, "updated_at">>,
+): Promise<void> {
+  const now = sqlNow();
+  const statements = [env.DB.prepare("DELETE FROM terminal_positions")];
+  for (const r of rows) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO terminal_positions
+           (ticket, symbol, action, lot, entry, sl, tp, price_current, profit, swap,
+            master_ticket, comment, opened_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        r.ticket,
+        r.symbol,
+        r.action,
+        r.lot,
+        r.entry,
+        r.sl,
+        r.tp,
+        r.price_current,
+        r.profit,
+        r.swap,
+        r.master_ticket,
+        r.comment,
+        r.opened_at,
+        now,
+      ),
+    );
+  }
+  await env.DB.batch(statements);
+}
+
+/** Replace the entire mirrored pending-order set (same snapshot semantics). */
+export async function replacePendingOrders(
+  env: Env,
+  rows: Array<Omit<TerminalOrderRow, "updated_at">>,
+): Promise<void> {
+  const now = sqlNow();
+  const statements = [env.DB.prepare("DELETE FROM terminal_orders")];
+  for (const r of rows) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO terminal_orders
+           (ticket, symbol, type, lot, price_open, sl, tp, comment, placed_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        r.ticket,
+        r.symbol,
+        r.type,
+        r.lot,
+        r.price_open,
+        r.sl,
+        r.tp,
+        r.comment,
+        r.placed_at,
+        now,
+      ),
+    );
+  }
+  await env.DB.batch(statements);
+}
+
+/** Upsert recently closed deals by ticket and prune entries older than 60 days. */
+export async function upsertClosedDeals(
+  env: Env,
+  rows: Array<Omit<TerminalHistoryRow, "updated_at">>,
+): Promise<void> {
+  const now = sqlNow();
+  const statements = rows.map((r) =>
+    env.DB.prepare(
+      `INSERT INTO terminal_history
+         (deal_ticket, position_ticket, symbol, action, lot, price, profit, swap,
+          commission, comment, closed_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(deal_ticket) DO UPDATE SET
+         position_ticket = excluded.position_ticket,
+         symbol = excluded.symbol, action = excluded.action, lot = excluded.lot,
+         price = excluded.price, profit = excluded.profit, swap = excluded.swap,
+         commission = excluded.commission, comment = excluded.comment,
+         closed_at = excluded.closed_at, updated_at = excluded.updated_at`,
+    ).bind(
+      r.deal_ticket,
+      r.position_ticket,
+      r.symbol,
+      r.action,
+      r.lot,
+      r.price,
+      r.profit,
+      r.swap,
+      r.commission,
+      r.comment,
+      r.closed_at,
+      now,
+    ),
+  );
+  if (statements.length > 0) await env.DB.batch(statements);
+  await env.DB.prepare(
+    "DELETE FROM terminal_history WHERE closed_at < datetime('now','-60 day')",
+  ).run();
 }

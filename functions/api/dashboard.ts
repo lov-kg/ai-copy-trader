@@ -1,8 +1,20 @@
-import type { CORS, Env, SettingsRow } from "../_lib/types";
+import type {
+  CORS,
+  Env,
+  SettingsRow,
+  SymbolLevelsRow,
+  TerminalHistoryRow,
+  TerminalOrderRow,
+  TerminalPositionRow,
+} from "../_lib/types";
 import {
   DASHBOARD_DEFAULT_LIMIT,
+  HISTORY_COLUMNS,
+  ORDER_COLUMNS,
+  POSITION_COLUMNS,
   SETTINGS_COLUMNS,
   SIGNAL_COLUMNS,
+  SYMBOL_LEVELS_COLUMNS,
   TRADE_COLUMNS,
 } from "../_lib/types";
 import { asInt, clampInt, fail, isAuthorized, ok, route, sqlNow } from "../_lib/http";
@@ -49,12 +61,19 @@ async function handleDashboard(request: Request, env: Env, cors: CORS): Promise<
     200,
   );
 
-  const [settingsRes, statsRes, signalsRes, tradesRes] = await env.DB.batch([
-    env.DB.prepare(`SELECT ${SETTINGS_COLUMNS} FROM settings WHERE id = 1`),
-    env.DB.prepare(STATS_SQL),
-    env.DB.prepare(`SELECT ${SIGNAL_COLUMNS} FROM signals ORDER BY id DESC LIMIT ?`).bind(limit),
-    env.DB.prepare(`SELECT ${TRADE_COLUMNS} FROM trades ORDER BY id DESC LIMIT ?`).bind(limit),
-  ]);
+  const [settingsRes, statsRes, signalsRes, tradesRes, levelsRes, positionsRes, ordersRes, historyRes] =
+    await env.DB.batch([
+      env.DB.prepare(`SELECT ${SETTINGS_COLUMNS} FROM settings WHERE id = 1`),
+      env.DB.prepare(STATS_SQL),
+      env.DB.prepare(`SELECT ${SIGNAL_COLUMNS} FROM signals ORDER BY id DESC LIMIT ?`).bind(limit),
+      env.DB.prepare(`SELECT ${TRADE_COLUMNS} FROM trades ORDER BY id DESC LIMIT ?`).bind(limit),
+      env.DB.prepare(`SELECT ${SYMBOL_LEVELS_COLUMNS} FROM symbol_levels ORDER BY symbol ASC`),
+      env.DB.prepare(`SELECT ${POSITION_COLUMNS} FROM terminal_positions ORDER BY symbol ASC, ticket ASC`),
+      env.DB.prepare(`SELECT ${ORDER_COLUMNS} FROM terminal_orders ORDER BY symbol ASC, ticket ASC`),
+      env.DB.prepare(
+        `SELECT ${HISTORY_COLUMNS} FROM terminal_history ORDER BY closed_at DESC, deal_ticket DESC LIMIT ?`,
+      ).bind(Math.max(limit, 50)),
+    ]);
 
   const settings =
     (settingsRes.results?.[0] as SettingsRow | undefined) ?? {
@@ -90,6 +109,10 @@ async function handleDashboard(request: Request, env: Env, cors: CORS): Promise<
     },
     signals: signalsRes.results ?? [],
     trades: tradesRes.results ?? [],
+    levels: (levelsRes.results ?? []) as SymbolLevelsRow[],
+    positions: (positionsRes.results ?? []) as TerminalPositionRow[],
+    orders: (ordersRes.results ?? []) as TerminalOrderRow[],
+    history: (historyRes.results ?? []) as TerminalHistoryRow[],
   });
 }
 

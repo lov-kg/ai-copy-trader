@@ -44,13 +44,29 @@ async function handleReset(request: Request, env: Env, cors: CORS): Promise<Resp
 
   const before = await env.DB.prepare(
     `SELECT
-       (SELECT COUNT(*) FROM signals) AS signals,
-       (SELECT COUNT(*) FROM trades)  AS trades`,
-  ).first<{ signals: number; trades: number }>();
+       (SELECT COUNT(*) FROM signals)            AS signals,
+       (SELECT COUNT(*) FROM trades)             AS trades,
+       (SELECT COUNT(*) FROM terminal_positions) AS positions,
+       (SELECT COUNT(*) FROM terminal_orders)    AS orders,
+       (SELECT COUNT(*) FROM terminal_history)   AS history,
+       (SELECT COUNT(*) FROM symbol_levels)      AS levels`,
+  ).first<{
+    signals: number;
+    trades: number;
+    positions: number;
+    orders: number;
+    history: number;
+    levels: number;
+  }>();
 
   const statements = [
     env.DB.prepare("DELETE FROM trades"),
     env.DB.prepare("DELETE FROM signals"),
+    // Mirror tables are fully wiped too, so the dashboard returns to a clean state.
+    env.DB.prepare("DELETE FROM terminal_positions"),
+    env.DB.prepare("DELETE FROM terminal_orders"),
+    env.DB.prepare("DELETE FROM terminal_history"),
+    env.DB.prepare("DELETE FROM symbol_levels"),
   ];
 
   if (resetSettings) {
@@ -114,6 +130,10 @@ async function handleReset(request: Request, env: Env, cors: CORS): Promise<Resp
     cleared: {
       signals: Number(before?.signals ?? 0),
       trades: Number(before?.trades ?? 0),
+      positions: Number(before?.positions ?? 0),
+      orders: Number(before?.orders ?? 0),
+      history: Number(before?.history ?? 0),
+      levels: Number(before?.levels ?? 0),
     },
     settings_reset: resetSettings,
     settings: publicSettings(settings),

@@ -107,3 +107,79 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_master_ticket_live
   WHERE master_ticket IS NOT NULL
     AND action IN ('BUY', 'SELL')
     AND status <> 'CLOSED';
+
+-- ----------------------------------------------------------------------------
+--  Live terminal telemetry — reported by the MT5 EA every few seconds via
+--  POST /api/sync/telemetry. These tables are a mirror of the terminal state
+--  (not the command queue) and are surfaced read-only on the dashboard.
+-- ----------------------------------------------------------------------------
+
+-- Latest pivot / buffer snapshot per symbol (one row per attached chart).
+CREATE TABLE IF NOT EXISTS symbol_levels (
+  symbol           TEXT PRIMARY KEY,   -- broker symbol (e.g. XAUUSDm)
+  pivot_timeframe  TEXT,               -- "H4", "D1", ...
+  pp               REAL,
+  r1               REAL,
+  r2               REAL,
+  r3               REAL,
+  s1               REAL,
+  s2               REAL,
+  s3               REAL,
+  buffer           REAL,               -- ATR-derived trigger buffer
+  updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Live open positions mirrored from the terminal (account-wide snapshot).
+CREATE TABLE IF NOT EXISTS terminal_positions (
+  ticket         TEXT PRIMARY KEY,     -- follower position ticket
+  symbol         TEXT NOT NULL,
+  action         TEXT,                 -- BUY / SELL
+  lot            REAL,
+  entry          REAL,
+  sl             REAL,
+  tp             REAL,
+  price_current  REAL,
+  profit         REAL,
+  swap           REAL,
+  master_ticket  TEXT,
+  comment        TEXT,
+  opened_at      TEXT,                 -- terminal position open time
+  updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_terminal_positions_symbol ON terminal_positions (symbol);
+
+-- Pending orders sitting on the terminal (limit/stop orders).
+CREATE TABLE IF NOT EXISTS terminal_orders (
+  ticket      TEXT PRIMARY KEY,
+  symbol      TEXT NOT NULL,
+  type        TEXT,                    -- BUY_LIMIT / SELL_STOP / ...
+  lot         REAL,
+  price_open  REAL,
+  sl          REAL,
+  tp          REAL,
+  comment     TEXT,
+  placed_at   TEXT,                    -- terminal order setup time
+  updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_terminal_orders_symbol ON terminal_orders (symbol);
+
+-- Recent closed deals (position history) mirrored from the terminal.
+CREATE TABLE IF NOT EXISTS terminal_history (
+  deal_ticket      TEXT PRIMARY KEY,   -- closing deal ticket
+  position_ticket  TEXT,
+  symbol           TEXT NOT NULL,
+  action           TEXT,               -- position side (BUY / SELL)
+  lot              REAL,
+  price            REAL,
+  profit           REAL,
+  swap             REAL,
+  commission       REAL,
+  comment          TEXT,
+  closed_at        TEXT,               -- deal time
+  updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_terminal_history_symbol_time
+  ON terminal_history (symbol, closed_at DESC);

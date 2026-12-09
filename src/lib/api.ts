@@ -68,6 +68,73 @@ export interface DashboardPayload {
   stats: Stats;
   signals: SignalRow[];
   trades: TradeRow[];
+  levels: SymbolLevelsRow[];
+  positions: PositionRow[];
+  orders: OrderRow[];
+  history: HistoryRow[];
+}
+
+/** Latest pivot levels reported by an MT5 chart. */
+export interface SymbolLevelsRow {
+  symbol: string;
+  pivot_timeframe: string | null;
+  pp: number | null;
+  r1: number | null;
+  r2: number | null;
+  r3: number | null;
+  s1: number | null;
+  s2: number | null;
+  s3: number | null;
+  buffer: number | null;
+  updated_at: string;
+}
+
+/** Live open position mirrored from the terminal. */
+export interface PositionRow {
+  ticket: string;
+  symbol: string;
+  action: string | null;
+  lot: number | null;
+  entry: number | null;
+  sl: number | null;
+  tp: number | null;
+  price_current: number | null;
+  profit: number | null;
+  swap: number | null;
+  master_ticket: string | null;
+  comment: string | null;
+  opened_at: string | null;
+  updated_at: string;
+}
+
+/** Pending order mirrored from the terminal. */
+export interface OrderRow {
+  ticket: string;
+  symbol: string;
+  type: string | null;
+  lot: number | null;
+  price_open: number | null;
+  sl: number | null;
+  tp: number | null;
+  comment: string | null;
+  placed_at: string | null;
+  updated_at: string;
+}
+
+/** Recently closed deal mirrored from the terminal. */
+export interface HistoryRow {
+  deal_ticket: string;
+  position_ticket: string | null;
+  symbol: string;
+  action: string | null;
+  lot: number | null;
+  price: number | null;
+  profit: number | null;
+  swap: number | null;
+  commission: number | null;
+  comment: string | null;
+  closed_at: string | null;
+  updated_at: string;
 }
 
 export interface SettingsPatch {
@@ -182,7 +249,14 @@ export async function postSettings(
 
 export interface ResetResult {
   ok: boolean;
-  cleared: { signals: number; trades: number };
+  cleared: {
+    signals: number;
+    trades: number;
+    positions?: number;
+    orders?: number;
+    history?: number;
+    levels?: number;
+  };
   settings_reset: boolean;
   settings: Settings;
   server_time: string;

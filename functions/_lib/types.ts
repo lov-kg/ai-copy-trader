@@ -86,6 +86,69 @@ export interface SignalRow {
   created_at: string;
 }
 
+/** Latest pivot levels reported by an MT5 chart (one row per symbol). */
+export interface SymbolLevelsRow {
+  symbol: string;
+  pivot_timeframe: string | null;
+  pp: number | null;
+  r1: number | null;
+  r2: number | null;
+  r3: number | null;
+  s1: number | null;
+  s2: number | null;
+  s3: number | null;
+  buffer: number | null;
+  updated_at: string;
+}
+
+/** Live open position mirrored from the terminal. */
+export interface TerminalPositionRow {
+  ticket: string;
+  symbol: string;
+  action: string | null;
+  lot: number | null;
+  entry: number | null;
+  sl: number | null;
+  tp: number | null;
+  price_current: number | null;
+  profit: number | null;
+  swap: number | null;
+  master_ticket: string | null;
+  comment: string | null;
+  opened_at: string | null;
+  updated_at: string;
+}
+
+/** Pending order mirrored from the terminal. */
+export interface TerminalOrderRow {
+  ticket: string;
+  symbol: string;
+  type: string | null;
+  lot: number | null;
+  price_open: number | null;
+  sl: number | null;
+  tp: number | null;
+  comment: string | null;
+  placed_at: string | null;
+  updated_at: string;
+}
+
+/** Recently closed deal mirrored from the terminal. */
+export interface TerminalHistoryRow {
+  deal_ticket: string;
+  position_ticket: string | null;
+  symbol: string;
+  action: string | null;
+  lot: number | null;
+  price: number | null;
+  profit: number | null;
+  swap: number | null;
+  commission: number | null;
+  comment: string | null;
+  closed_at: string | null;
+  updated_at: string;
+}
+
 /** A normalised trading instruction, before DB persistence. */
 export interface Intent {
   action: IntentAction;
@@ -134,8 +197,22 @@ export const TRADE_COLUMNS =
 export const SIGNAL_COLUMNS =
   "id, raw_text, parsed_json, ai_approved, ai_reason, confidence_score, created_at";
 
+export const SYMBOL_LEVELS_COLUMNS =
+  "symbol, pivot_timeframe, pp, r1, r2, r3, s1, s2, s3, buffer, updated_at";
+
+export const POSITION_COLUMNS =
+  "ticket, symbol, action, lot, entry, sl, tp, price_current, profit, swap, " +
+  "master_ticket, comment, opened_at, updated_at";
+
+export const ORDER_COLUMNS =
+  "ticket, symbol, type, lot, price_open, sl, tp, comment, placed_at, updated_at";
+
+export const HISTORY_COLUMNS =
+  "deal_ticket, position_ticket, symbol, action, lot, price, profit, swap, " +
+  "commission, comment, closed_at, updated_at";
+
 export const MAX_TEXT_LENGTH = 2_000;
-export const MAX_BODY_BYTES = 32_768;
+export const MAX_BODY_BYTES = 131_072;
 export const GEMINI_TIMEOUT_MS = 12_000;
 export const SYNC_BATCH_LIMIT = 100;
 export const DASHBOARD_DEFAULT_LIMIT = 25;
