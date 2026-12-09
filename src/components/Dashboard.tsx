@@ -372,6 +372,13 @@ export default function Dashboard() {
     }
   };
 
+  const openResetModal = () => {
+    setResetConfirm("");
+    setResetError("");
+    setResetSettings(true);
+    setShowResetModal(true);
+  };
+
   const runReset = async (e: React.FormEvent) => {
     e.preventDefault();
     setResetError("");
@@ -509,16 +516,11 @@ export default function Dashboard() {
 
             <button
               className="btn-danger"
-              onClick={() => {
-                setResetConfirm("");
-                setResetError("");
-                setResetSettings(true);
-                setShowResetModal(true);
-              }}
+              onClick={openResetModal}
               title="Erase all signals, trades and reset settings"
             >
               <Trash2 size={15} />
-              <span className="hidden sm:inline">Wipe</span>
+              <span>Wipe</span>
             </button>
 
             <button className="btn-muted" onClick={handleLogout} title="Lock dashboard">
@@ -740,6 +742,19 @@ export default function Dashboard() {
                 </button>
               </div>
             </form>
+
+            <div className="mt-6 rounded-xl border border-rose-500/30 bg-rose-500/5 p-4">
+              <p className="flex items-center gap-2 text-sm font-semibold text-rose-200">
+                <Trash2 size={15} /> Danger zone
+              </p>
+              <p className="mt-1 text-[11px] leading-5 text-slate-400">
+                Permanently delete every signal, trade and pending command, and optionally reset
+                settings to defaults. The dashboard returns to a completely clean state.
+              </p>
+              <button type="button" className="btn-danger mt-3 w-full" onClick={openResetModal}>
+                <Trash2 size={16} /> Reset dashboard data
+              </button>
+            </div>
           </section>
 
           {/* Feed */}
