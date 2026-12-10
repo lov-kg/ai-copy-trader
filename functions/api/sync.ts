@@ -1,5 +1,10 @@
-import type { CORS, Env, SettingsRow, TradeRow } from "../_lib/types";
-import { SYNC_BATCH_LIMIT, SETTINGS_COLUMNS, TRADE_COLUMNS } from "../_lib/types";
+import type { CORS, Env, ExnessLevelsRow, SettingsRow, TradeRow } from "../_lib/types";
+import {
+  EXNESS_LEVELS_COLUMNS,
+  SYNC_BATCH_LIMIT,
+  SETTINGS_COLUMNS,
+  TRADE_COLUMNS,
+} from "../_lib/types";
 import { fail, isAuthorized, ok, route } from "../_lib/http";
 import { loadSettings, syncSettings } from "../_lib/settings";
 
@@ -23,8 +28,9 @@ async function handleSync(request: Request, env: Env, cors: CORS): Promise<Respo
     return fail(cors, 401, "UNAUTHORIZED", "Missing or invalid webhook bearer token");
   }
 
-  // One D1 round trip: settings row + pending queue (index-only scan via idx_trades_status_id).
-  const [settingsRes, pendingRes] = await env.DB.batch([
+  // One D1 round trip: settings row + pending queue (index-only scan via idx_trades_status_id)
+  // + latest Exness card levels the EA adopts for its chart overlay.
+  const [settingsRes, pendingRes, exnessRes] = await env.DB.batch([
     env.DB.prepare(`SELECT ${SETTINGS_COLUMNS} FROM settings WHERE id = 1`),
     env.DB.prepare(
       `SELECT ${TRADE_COLUMNS} FROM trades
@@ -32,20 +38,23 @@ async function handleSync(request: Request, env: Env, cors: CORS): Promise<Respo
        ORDER BY id ASC
        LIMIT ${SYNC_BATCH_LIMIT}`,
     ),
+    env.DB.prepare(`SELECT ${EXNESS_LEVELS_COLUMNS} FROM exness_levels ORDER BY symbol ASC`),
   ]);
 
   let settings = settingsRes.results?.[0] as SettingsRow | undefined;
   if (!settings) settings = await loadSettings(env); // self-heal a missing bootstrap row
 
   const commands = ((pendingRes.results ?? []) as TradeRow[]).map(toCommand);
+  const exnessLevels = (exnessRes.results ?? []) as ExnessLevelsRow[];
 
   return ok(cors, {
     server_time: new Date().toISOString(),
-    poll_after_ms: 5000,
+    poll_after_ms: 500,
     paused: settings.is_paused === 1,
     settings: syncSettings(settings),
     count: commands.length,
     commands,
+    exness_levels: exnessLevels,
   });
 }
 

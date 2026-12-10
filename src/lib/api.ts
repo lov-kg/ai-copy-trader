@@ -256,6 +256,7 @@ export interface ResetResult {
     orders?: number;
     history?: number;
     levels?: number;
+    exness?: number;
   };
   settings_reset: boolean;
   settings: Settings;

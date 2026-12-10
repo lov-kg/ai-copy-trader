@@ -101,6 +101,21 @@ export interface SymbolLevelsRow {
   updated_at: string;
 }
 
+/** Latest Exness/Trading-Central card levels captured by the browser watcher. */
+export interface ExnessLevelsRow {
+  symbol: string;
+  direction: string | null;
+  pivot: number | null;
+  r1: number | null;
+  r2: number | null;
+  r3: number | null;
+  s1: number | null;
+  s2: number | null;
+  s3: number | null;
+  fingerprint: string | null;
+  updated_at: string;
+}
+
 /** Live open position mirrored from the terminal. */
 export interface TerminalPositionRow {
   ticket: string;
@@ -199,6 +214,9 @@ export const SIGNAL_COLUMNS =
 
 export const SYMBOL_LEVELS_COLUMNS =
   "symbol, pivot_timeframe, pp, r1, r2, r3, s1, s2, s3, buffer, updated_at";
+
+export const EXNESS_LEVELS_COLUMNS =
+  "symbol, direction, pivot, r1, r2, r3, s1, s2, s3, fingerprint, updated_at";
 
 export const POSITION_COLUMNS =
   "ticket, symbol, action, lot, entry, sl, tp, price_current, profit, swap, " +

@@ -49,7 +49,8 @@ async function handleReset(request: Request, env: Env, cors: CORS): Promise<Resp
        (SELECT COUNT(*) FROM terminal_positions) AS positions,
        (SELECT COUNT(*) FROM terminal_orders)    AS orders,
        (SELECT COUNT(*) FROM terminal_history)   AS history,
-       (SELECT COUNT(*) FROM symbol_levels)      AS levels`,
+       (SELECT COUNT(*) FROM symbol_levels)      AS levels,
+       (SELECT COUNT(*) FROM exness_levels)      AS exness`,
   ).first<{
     signals: number;
     trades: number;
@@ -57,6 +58,7 @@ async function handleReset(request: Request, env: Env, cors: CORS): Promise<Resp
     orders: number;
     history: number;
     levels: number;
+    exness: number;
   }>();
 
   const statements = [
@@ -67,6 +69,9 @@ async function handleReset(request: Request, env: Env, cors: CORS): Promise<Resp
     env.DB.prepare("DELETE FROM terminal_orders"),
     env.DB.prepare("DELETE FROM terminal_history"),
     env.DB.prepare("DELETE FROM symbol_levels"),
+    // Exness card cache + fingerprint ledger (lets the watcher queue again).
+    env.DB.prepare("DELETE FROM exness_levels"),
+    env.DB.prepare("DELETE FROM exness_seen"),
   ];
 
   if (resetSettings) {
@@ -134,6 +139,7 @@ async function handleReset(request: Request, env: Env, cors: CORS): Promise<Resp
       orders: Number(before?.orders ?? 0),
       history: Number(before?.history ?? 0),
       levels: Number(before?.levels ?? 0),
+      exness: Number(before?.exness ?? 0),
     },
     settings_reset: resetSettings,
     settings: publicSettings(settings),

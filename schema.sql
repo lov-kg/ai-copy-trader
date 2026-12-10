@@ -183,3 +183,31 @@ CREATE TABLE IF NOT EXISTS terminal_history (
 
 CREATE INDEX IF NOT EXISTS idx_terminal_history_symbol_time
   ON terminal_history (symbol, closed_at DESC);
+
+-- ----------------------------------------------------------------------------
+--  Exness browser-watcher signals — the userscript / screen watcher posts the
+--  latest Trading-Central card levels to POST /api/webhook. We keep the newest
+--  card per symbol (returned by GET /api/sync so the EA can draw the lines) and
+--  a permanent fingerprint ledger so the same card is never queued twice.
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS exness_levels (
+  symbol       TEXT PRIMARY KEY,   -- canonical base symbol (e.g. XAUUSD)
+  direction    TEXT,               -- BUY / SELL
+  pivot        REAL,
+  r1           REAL,
+  r2           REAL,
+  r3           REAL,
+  s1           REAL,
+  s2           REAL,
+  s3           REAL,
+  fingerprint  TEXT,
+  updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS exness_seen (
+  fingerprint  TEXT PRIMARY KEY,   -- stable card hash from the watcher
+  symbol       TEXT,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_exness_seen_created ON exness_seen (created_at DESC);

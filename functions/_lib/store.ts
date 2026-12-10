@@ -1,5 +1,6 @@
 import type {
   Env,
+  ExnessLevelsRow,
   Intent,
   Screening,
   SettingsRow,
@@ -348,4 +349,63 @@ export async function upsertClosedDeals(
   await env.DB.prepare(
     "DELETE FROM terminal_history WHERE closed_at < datetime('now','-60 day')",
   ).run();
+}
+
+//+------------------------------------------------------------------+
+//| Exness browser-watcher signals                                   |
+//+------------------------------------------------------------------+
+
+/** Upsert the newest Exness/Trading-Central card levels for a symbol. */
+export async function saveExnessLevels(
+  env: Env,
+  row: Omit<ExnessLevelsRow, "updated_at">,
+): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO exness_levels
+       (symbol, direction, pivot, r1, r2, r3, s1, s2, s3, fingerprint, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(symbol) DO UPDATE SET
+       direction = excluded.direction,
+       pivot = excluded.pivot,
+       r1 = excluded.r1, r2 = excluded.r2, r3 = excluded.r3,
+       s1 = excluded.s1, s2 = excluded.s2, s3 = excluded.s3,
+       fingerprint = excluded.fingerprint, updated_at = excluded.updated_at`,
+  )
+    .bind(
+      row.symbol,
+      row.direction,
+      row.pivot,
+      row.r1,
+      row.r2,
+      row.r3,
+      row.s1,
+      row.s2,
+      row.s3,
+      row.fingerprint,
+      sqlNow(),
+    )
+    .run();
+}
+
+/** True when this signal-card fingerprint has already been queued. */
+export async function exnessFingerprintSeen(env: Env, fingerprint: string): Promise<boolean> {
+  const row = await env.DB.prepare(
+    "SELECT 1 AS seen FROM exness_seen WHERE fingerprint = ? LIMIT 1",
+  )
+    .bind(fingerprint)
+    .first<{ seen: number }>();
+  return Boolean(row?.seen);
+}
+
+/** Permanently remember a card fingerprint so it is never queued twice. */
+export async function rememberExnessFingerprint(
+  env: Env,
+  fingerprint: string,
+  symbol: string | null,
+): Promise<void> {
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO exness_seen (fingerprint, symbol, created_at) VALUES (?, ?, ?)",
+  )
+    .bind(fingerprint, symbol, sqlNow())
+    .run();
 }

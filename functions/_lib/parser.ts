@@ -210,6 +210,96 @@ export function intentFromJson(payload: Record<string, unknown>): Intent {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Exness / Trading-Central browser-watcher payloads
+// ---------------------------------------------------------------------------
+
+export interface ExnessLevels {
+  direction: "BUY" | "SELL" | null;
+  pivot: number | null;
+  r1: number | null;
+  r2: number | null;
+  r3: number | null;
+  s1: number | null;
+  s2: number | null;
+  s3: number | null;
+  fingerprint: string | null;
+}
+
+function pickLevel(payload: Record<string, unknown>, ...keys: string[]): number | null {
+  for (const key of keys) {
+    const n = asNumber(payload[key]);
+    if (n !== null) return n;
+  }
+  return null;
+}
+
+function normalizeDirection(value: unknown): "BUY" | "SELL" | null {
+  const v = String(value ?? "")
+    .trim()
+    .toUpperCase();
+  if (v === "BUY" || v === "LONG" || v === "BULLISH") return "BUY";
+  if (v === "SELL" || v === "SHORT" || v === "BEARISH") return "SELL";
+  return null;
+}
+
+/** Extract the raw card fields from a structured watcher payload. */
+export function parseExnessLevels(payload: Record<string, unknown>): ExnessLevels {
+  return {
+    direction: normalizeDirection(
+      payload.direction ?? payload.action ?? payload.preference ?? payload.bias,
+    ),
+    pivot: pickLevel(payload, "pivot", "pp", "pivot_point"),
+    r1: pickLevel(payload, "r1", "resistance1", "resistance_1"),
+    r2: pickLevel(payload, "r2", "resistance2", "resistance_2"),
+    r3: pickLevel(payload, "r3", "resistance3", "resistance_3"),
+    s1: pickLevel(payload, "s1", "support1", "support_1"),
+    s2: pickLevel(payload, "s2", "support2", "support_2"),
+    s3: pickLevel(payload, "s3", "support3", "support_3"),
+    fingerprint: firstString(
+      payload.fingerprint,
+      payload.card_id,
+      payload.signal_id,
+      payload.id,
+    ),
+  };
+}
+
+/**
+ * Exness card rules:
+ *   BUY  -> target R1, stop at the pivot (fallback S1)
+ *   SELL -> target S1, stop at the pivot (fallback R1)
+ */
+export function exnessTradeLevels(levels: ExnessLevels): {
+  sl: number | null;
+  tp: number | null;
+} {
+  if (levels.direction === "BUY") {
+    return { sl: levels.pivot ?? levels.s1 ?? null, tp: levels.r1 ?? null };
+  }
+  if (levels.direction === "SELL") {
+    return { sl: levels.pivot ?? levels.r1 ?? null, tp: levels.s1 ?? null };
+  }
+  return { sl: null, tp: null };
+}
+
+/** Stable fallback fingerprint when the watcher did not send one. */
+export function exnessFingerprint(levels: ExnessLevels, baseSymbol: string | null): string {
+  if (levels.fingerprint) return levels.fingerprint;
+  return [
+    "exness",
+    baseSymbol ?? "?",
+    levels.direction ?? "?",
+    levels.pivot ?? "?",
+    levels.r1 ?? "?",
+    levels.r2 ?? "?",
+    levels.r3 ?? "?",
+    levels.s1 ?? "?",
+    levels.s2 ?? "?",
+    levels.s3 ?? "?",
+  ].join(":");
+}
+
 /**
  * Structured payloads keep their explicit trade parameters (they came from the
  * master terminal), while the AI contributes the verdict/confidence/reason.
