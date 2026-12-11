@@ -77,15 +77,78 @@ function fmtNum(n: number | null | undefined, digits = 2): string {
   });
 }
 
+function fmtSigned(n: number | null | undefined, digits = 5): string {
+  if (n === null || n === undefined || Number.isNaN(n)) return "—";
+  const abs = fmtNum(Math.abs(n), digits);
+  if (n > 0) return `+${abs}`;
+  if (n < 0) return `-${abs}`;
+  return abs;
+}
+
+/**
+ * D1 stores timestamps as naive UTC ("YYYY-MM-DD HH:MM:SS"), while API rows use
+ * ISO with a zone. Normalise both so freshness/age maths is correct everywhere.
+ */
+function parseDbTime(v: string | null | undefined): number | null {
+  if (!v) return null;
+  const s = v.trim();
+  if (!s) return null;
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)
+    ? `${s.replace(" ", "T")}Z`
+    : s;
+  const t = new Date(iso).getTime();
+  return Number.isNaN(t) ? null : t;
+}
+
+function fmtAge(ms: number | null, nowMs: number): string {
+  if (ms === null) return "—";
+  const sec = Math.max(0, Math.round((nowMs - ms) / 1000));
+  if (sec < 5) return "just now";
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ${min % 60}m ago`;
+  const day = Math.floor(hr / 24);
+  return `${day}d ago`;
+}
+
+function fmtMinutes(sec: number | null): string {
+  if (sec === null) return "—";
+  if (sec < 60) return `${Math.max(0, Math.round(sec))}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  return `${Math.floor(min / 60)}h ${min % 60}m`;
+}
+
+function relationLabel(distance: number | null): string {
+  if (distance === null) return "no live price";
+  if (Math.abs(distance) < 1e-9) return "at pivot";
+  return distance > 0 ? "above pivot" : "below pivot";
+}
+
+/** A symbol's telemetry older than this is flagged STALE. */
+const STALE_AFTER_SEC = 180;
+/** Bridge considered offline when no telemetry arrived within this window. */
+const OFFLINE_AFTER_SEC = 900;
+
 function badgeClass(kind: string): string {
   const k = kind.toUpperCase();
-  if (k === "APPROVED" || k === "OPEN" || k === "OK" || k === "CONNECTED")
+  if (
+    k === "APPROVED" ||
+    k === "OPEN" ||
+    k === "OK" ||
+    k === "CONNECTED" ||
+    k === "ACTIVE" ||
+    k === "LIVE" ||
+    k === "BUY"
+  )
     return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
-  if (k === "REJECTED" || k === "ERROR" || k === "FAILED")
+  if (k === "REJECTED" || k === "ERROR" || k === "FAILED" || k === "OFFLINE" || k === "SELL")
     return "bg-rose-500/15 text-rose-300 border-rose-500/30";
-  if (k === "PENDING" || k === "SKIPPED" || k === "PAUSED")
+  if (k === "PENDING" || k === "SKIPPED" || k === "PAUSED" || k === "WAITING" || k === "STALE")
     return "bg-amber-500/15 text-amber-300 border-amber-500/30";
-  if (k === "CLOSED")
+  if (k === "CLOSED" || k === "WATCHING" || k === "IDLE")
     return "bg-slate-500/15 text-slate-300 border-slate-500/30";
   return "bg-sky-500/15 text-sky-300 border-sky-500/30";
 }
@@ -100,6 +163,146 @@ function Badge({ value }: { value: string }) {
       {value}
     </span>
   );
+}
+
+type BridgeState = "live" | "stale" | "offline" | "none";
+
+type OpsState = "active" | "waiting" | "stale" | "watching" | "idle";
+
+/** Merged per-symbol view of levels, positions, orders and recent signals. */
+interface SymbolOps {
+  symbol: string;
+  state: OpsState;
+  bias: "BUY" | "SELL" | null;
+  biasSource: string;
+  price: number | null;
+  pivot: number | null;
+  distance: number | null;
+  lots: number | null;
+  updatedAt: string | null;
+  note: string;
+}
+
+/**
+ * Derive signal bias + execution state for every symbol the terminal reported.
+ * Bias priority: open position -> pending trade -> latest signal -> price vs PP.
+ */
+function buildSymbolOps(
+  levels: SymbolLevelsRow[],
+  positions: PositionRow[],
+  orders: OrderRow[],
+  trades: TradeRow[],
+  nowMs: number,
+): SymbolOps[] {
+  const symbols = new Set<string>();
+  levels.forEach((r) => symbols.add(r.symbol));
+  positions.forEach((r) => symbols.add(r.symbol));
+  orders.forEach((r) => symbols.add(r.symbol));
+  // Only include symbols with a live/pending signal; closed history would add noise.
+  trades.forEach((r) => {
+    const status = String(r.status).toUpperCase();
+    if (status === "PENDING" || status === "OPEN") symbols.add(r.symbol);
+  });
+
+  const recency = (v: string | null | undefined) => parseDbTime(v) ?? 0;
+  const stateOrder: Record<OpsState, number> = {
+    active: 0,
+    waiting: 1,
+    stale: 2,
+    watching: 3,
+    idle: 4,
+  };
+
+  return Array.from(symbols)
+    .map((symbol) => {
+      const level = levels.find((r) => r.symbol === symbol) ?? null;
+      const symPositions = positions.filter((r) => r.symbol === symbol);
+      const symOrders = orders.filter((r) => r.symbol === symbol);
+      const symTrades = trades
+        .filter((r) => r.symbol === symbol)
+        .sort((a, b) => recency(b.updated_at) - recency(a.updated_at));
+
+      const pendingTrade = symTrades.find(
+        (t) =>
+          String(t.status).toUpperCase() === "PENDING" &&
+          (t.action === "BUY" || t.action === "SELL"),
+      );
+      const latestTrade = symTrades.find((t) => t.action === "BUY" || t.action === "SELL");
+
+      const price =
+        symPositions.find((p) => p.price_current !== null)?.price_current ??
+        symOrders.find((o) => o.price_open !== null)?.price_open ??
+        latestTrade?.fill_price ??
+        latestTrade?.entry_price ??
+        null;
+      const pivot = level?.pp ?? null;
+
+      const posBias = symPositions.find((p) => p.action === "BUY" || p.action === "SELL");
+      let bias: "BUY" | "SELL" | null = null;
+      let biasSource = "no signal";
+      if (posBias) {
+        bias = posBias.action === "SELL" ? "SELL" : "BUY";
+        biasSource = "open position";
+      } else if (pendingTrade) {
+        bias = pendingTrade.action === "SELL" ? "SELL" : "BUY";
+        biasSource = "pending trade";
+      } else if (latestTrade) {
+        bias = latestTrade.action === "SELL" ? "SELL" : "BUY";
+        biasSource = "latest signal";
+      } else if (price !== null && pivot !== null) {
+        bias = price >= pivot ? "BUY" : "SELL";
+        biasSource = "price vs pivot";
+      }
+
+      // Newest telemetry timestamp touching this symbol.
+      const stamp = [
+        level?.updated_at,
+        ...symPositions.map((r) => r.updated_at),
+        ...symOrders.map((r) => r.updated_at),
+        symTrades[0]?.updated_at,
+      ]
+        .map((v) => (v ? { v, t: recency(v) } : null))
+        .filter((x): x is { v: string; t: number } => x !== null)
+        .sort((a, b) => b.t - a.t)[0];
+      const ageSec = stamp ? Math.max(0, (nowMs - stamp.t) / 1000) : null;
+
+      let state: OpsState;
+      if (symPositions.length > 0) state = "active";
+      else if (symOrders.length > 0 || pendingTrade) state = "waiting";
+      else if (ageSec !== null && ageSec > STALE_AFTER_SEC) state = "stale";
+      else if (level) state = "watching";
+      else state = "idle";
+
+      const distance = price !== null && pivot !== null ? price - pivot : null;
+      const lots = symPositions.reduce((sum, p) => sum + (p.lot ?? 0), 0) || null;
+
+      let note: string;
+      if (state === "active") {
+        note = `${fmtNum(lots ?? 0, 2)} lot open · ${biasSource}`;
+      } else if (state === "waiting") {
+        note = distance !== null ? `Order armed ${relationLabel(distance)}` : "Order awaiting price";
+      } else if (state === "stale") {
+        note = `Telemetry ${fmtMinutes(ageSec)} old`;
+      } else if (state === "watching") {
+        note = distance !== null ? `Watching · ${relationLabel(distance)}` : "Levels loaded, no signal";
+      } else {
+        note = "No telemetry";
+      }
+
+      return {
+        symbol,
+        state,
+        bias,
+        biasSource,
+        price,
+        pivot,
+        distance,
+        lots,
+        updatedAt: stamp?.v ?? level?.updated_at ?? null,
+        note,
+      };
+    })
+    .sort((a, b) => stateOrder[a.state] - stateOrder[b.state] || a.symbol.localeCompare(b.symbol));
 }
 
 function StatCard({
@@ -122,16 +325,214 @@ function StatCard({
     rose: "text-rose-300 bg-rose-400/10 border-rose-400/20",
   } as const;
   return (
-    <div className="panel p-5">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{title}</p>
-          <p className="mt-2 text-3xl font-bold tracking-tight text-white">{value}</p>
-          <p className="mt-2 text-xs text-slate-400">{sub}</p>
+    <div className="panel p-4 sm:p-5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 sm:text-xs">{title}</p>
+          <p className="mt-1.5 truncate text-2xl font-bold tracking-tight text-white sm:mt-2 sm:text-3xl">
+            {value}
+          </p>
+          <p className="mt-1.5 text-[11px] leading-4 text-slate-400 sm:mt-2 sm:text-xs">{sub}</p>
         </div>
-        <div className={`rounded-xl border p-3 ${toneMap[tone]}`}>{icon}</div>
+        <div className={`shrink-0 rounded-xl border p-2.5 sm:p-3 ${toneMap[tone]}`}>{icon}</div>
       </div>
     </div>
+  );
+}
+
+function InfoTile({
+  label,
+  value,
+  sub,
+  valueClass = "text-white",
+  icon,
+  badge,
+}: {
+  label: string;
+  value: string;
+  sub: string;
+  valueClass?: string;
+  icon?: React.ReactNode;
+  badge?: string;
+}) {
+  return (
+    <div className="rounded-xl border border-line bg-[#0c1526] p-3 sm:p-4">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 sm:text-[11px]">
+          {label}
+        </p>
+        {badge ? (
+          <Badge value={badge} />
+        ) : icon ? (
+          <span className="text-slate-500">{icon}</span>
+        ) : null}
+      </div>
+      <p className={`mt-1.5 truncate text-lg font-bold sm:text-xl ${valueClass}`}>{value}</p>
+      <p className="mt-1 text-[11px] leading-4 text-slate-400">{sub}</p>
+    </div>
+  );
+}
+
+function OperationsPanel({
+  conn,
+  lastSync,
+  nowMs,
+  telemetryMs,
+  bridgeState,
+  settings,
+  stats,
+  ops,
+}: {
+  conn: Conn;
+  lastSync: Date | null;
+  nowMs: number;
+  telemetryMs: number | null;
+  bridgeState: BridgeState;
+  settings: Settings;
+  stats: DashboardPayload["stats"] | undefined;
+  ops: SymbolOps[];
+}) {
+  const activeCount = ops.filter((o) => o.state === "active").length;
+  const waitingCount = ops.filter((o) => o.state === "waiting").length;
+  const staleCount = ops.filter((o) => o.state === "stale").length;
+
+  const bridgeValue =
+    bridgeState === "live"
+      ? "LIVE"
+      : bridgeState === "stale"
+        ? "STALE"
+        : bridgeState === "offline"
+          ? "OFFLINE"
+          : "NO DATA";
+  const bridgeClass =
+    bridgeState === "live"
+      ? "text-emerald-300"
+      : bridgeState === "stale"
+        ? "text-amber-300"
+        : bridgeState === "offline"
+          ? "text-rose-300"
+          : "text-slate-400";
+  const bridgeSub =
+    telemetryMs === null
+      ? "No MT5 telemetry received yet"
+      : `Last telemetry ${fmtAge(telemetryMs, nowMs)} · ${activeCount} active / ${waitingCount} waiting / ${staleCount} stale`;
+
+  return (
+    <section className="panel p-4 sm:p-6">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
+            <Wifi size={18} className="text-sky" />
+            Bridge &amp; Execution Status
+          </h2>
+          <p className="mt-1 text-xs text-slate-400">
+            Worker API health, master switch, risk envelope and per-symbol execution state.
+          </p>
+        </div>
+        <Badge
+          value={
+            conn === "connected" ? "API CONNECTED" : conn === "error" ? "API ERROR" : "API CONNECTING"
+          }
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <InfoTile
+          label="MT5 Bridge"
+          value={bridgeValue}
+          valueClass={bridgeClass}
+          sub={bridgeSub}
+          icon={<Wifi size={15} />}
+        />
+        <InfoTile
+          label="Copy Trading"
+          value={settings.is_paused ? "PAUSED" : "LIVE"}
+          valueClass={settings.is_paused ? "text-rose-300" : "text-emerald-300"}
+          sub={`Master switch · updated ${
+            settings.updated_at ? fmtAge(parseDbTime(settings.updated_at), nowMs) : "—"
+          }`}
+          icon={settings.is_paused ? <PauseCircle size={15} /> : <PlayCircle size={15} />}
+        />
+        <InfoTile
+          label="Max Open Trades"
+          value={String(settings.max_open_trades ?? "—")}
+          sub={`${stats?.open_trades ?? 0} open · ${stats?.pending_orders ?? 0} pending orders`}
+          icon={<Layers size={15} />}
+        />
+        <InfoTile
+          label="Symbol Suffix"
+          value={settings.symbol_suffix || "(none)"}
+          sub={`Allowed: ${
+            settings.allowed_symbols?.length ? settings.allowed_symbols.join(", ") : "all symbols"
+          }`}
+          icon={<Link2 size={15} />}
+        />
+      </div>
+
+      <div className="mt-5">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-white">Per-symbol execution</h3>
+          <p className="text-[11px] text-slate-500">
+            Updated {lastSync ? fmtAge(lastSync.getTime(), nowMs) : "—"} · polls every{" "}
+            {POLL_MS / 1000}s
+          </p>
+        </div>
+
+        {ops.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-line bg-[#0c1526] p-6 text-center text-sm text-slate-500">
+            No symbol telemetry yet. Connect the MT5 EA to populate levels and execution state.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {ops.map((o) => (
+              <div key={o.symbol} className="rounded-xl border border-line bg-[#0c1526] p-3 sm:p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-bold text-white">{o.symbol}</span>
+                  <Badge value={o.state.toUpperCase()} />
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                  {o.bias ? <Badge value={o.bias} /> : <span className="text-slate-500">No bias</span>}
+                  <span className="text-slate-500">{o.biasSource}</span>
+                </div>
+
+                <dl className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                  <div>
+                    <dt className="text-[10px] uppercase tracking-wider text-slate-500">Pivot</dt>
+                    <dd className="font-semibold text-amber-200">{levelFmt(o.pivot)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[10px] uppercase tracking-wider text-slate-500">Price</dt>
+                    <dd className="font-semibold text-slate-200">{levelFmt(o.price)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[10px] uppercase tracking-wider text-slate-500">
+                      Pivot distance
+                    </dt>
+                    <dd className="font-semibold text-slate-200">
+                      {o.distance === null ? "—" : fmtSigned(o.distance, 5)}
+                      <span className="ml-1 text-[10px] font-normal text-slate-500">
+                        {relationLabel(o.distance)}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[10px] uppercase tracking-wider text-slate-500">Updated</dt>
+                    <dd className="font-semibold text-slate-300">
+                      {o.updatedAt ? fmtAge(parseDbTime(o.updatedAt), nowMs) : "—"}
+                    </dd>
+                  </div>
+                </dl>
+
+                <p className="mt-2 truncate text-[11px] text-slate-400" title={o.note}>
+                  {o.note}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -211,6 +612,13 @@ export default function Dashboard() {
   const [testText, setTestText] = useState("XAUUSD BUY NOW 2655 SL 2648 TP 2675");
   const [testBusy, setTestBusy] = useState(false);
   const [testResult, setTestResult] = useState<string>("");
+
+  // A slow clock keeps relative "x ago" labels honest between polls.
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setClock(Date.now()), 10_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Load saved config
   useEffect(() => {
@@ -429,6 +837,44 @@ export default function Dashboard() {
       ? `FIXED · ${fmtNum(settings.fixed_lot, 2)} lot`
       : `PERCENT · ${fmtNum(settings.risk_percent, 2)}%`;
 
+  // Per-symbol execution state merges telemetry, positions, orders and trades.
+  const ops = useMemo(
+    () =>
+      buildSymbolOps(
+        payload?.levels || [],
+        payload?.positions || [],
+        payload?.orders || [],
+        payload?.trades || [],
+        clock,
+      ),
+    [payload, clock],
+  );
+
+  // Newest telemetry timestamp across everything the MT5 bridge reported.
+  const telemetryMs = useMemo(() => {
+    let newest: number | null = null;
+    const consider = (v: string | null | undefined) => {
+      const t = parseDbTime(v);
+      if (t !== null && (newest === null || t > newest)) newest = t;
+    };
+    (payload?.levels || []).forEach((r) => consider(r.updated_at));
+    (payload?.positions || []).forEach((r) => consider(r.updated_at));
+    (payload?.orders || []).forEach((r) => consider(r.updated_at));
+    (payload?.history || []).forEach((r) => consider(r.updated_at));
+    return newest;
+  }, [payload]);
+
+  const bridgeAgeSec =
+    telemetryMs === null ? null : Math.max(0, (clock - telemetryMs) / 1000);
+  const bridgeState: BridgeState =
+    bridgeAgeSec === null
+      ? "none"
+      : bridgeAgeSec <= STALE_AFTER_SEC
+        ? "live"
+        : bridgeAgeSec <= OFFLINE_AFTER_SEC
+          ? "stale"
+          : "offline";
+
   // ---------- Login screen ----------
   if (!unlocked) {
     return (
@@ -497,7 +943,7 @@ export default function Dashboard() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
             {/* Connection badge */}
             <div
               className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-semibold ${
@@ -540,7 +986,7 @@ export default function Dashboard() {
             <button
               onClick={() => void toggleKillSwitch()}
               disabled={killBusy || !payload}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold tracking-wide transition border ${
+              className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-extrabold tracking-wide transition border sm:w-auto ${
                 settings.is_paused
                   ? "bg-rose-500/15 text-rose-200 border-rose-500/40 hover:bg-rose-500/25"
                   : "bg-emerald-500/15 text-emerald-200 border-emerald-500/40 hover:bg-emerald-500/25"
@@ -548,7 +994,12 @@ export default function Dashboard() {
               title="Master kill switch (updates is_paused)"
             >
               {settings.is_paused ? <PauseCircle size={18} /> : <PlayCircle size={18} />}
-              {settings.is_paused ? "MASTER COPY-TRADING: PAUSED" : "MASTER COPY-TRADING: ON"}
+              <span className="hidden sm:inline">
+                {settings.is_paused ? "MASTER COPY-TRADING: PAUSED" : "MASTER COPY-TRADING: ON"}
+              </span>
+              <span className="sm:hidden">
+                {settings.is_paused ? "COPY-TRADING PAUSED" : "COPY-TRADING LIVE"}
+              </span>
             </button>
           </div>
         </div>
@@ -599,11 +1050,24 @@ export default function Dashboard() {
           />
         </section>
 
+        <OperationsPanel
+          conn={conn}
+          lastSync={lastSync}
+          nowMs={clock}
+          telemetryMs={telemetryMs}
+          bridgeState={bridgeState}
+          settings={settings}
+          stats={stats}
+          ops={ops}
+        />
+
         <TerminalStatePanel
           levels={payload?.levels || []}
           positions={payload?.positions || []}
           orders={payload?.orders || []}
           history={payload?.history || []}
+          ops={ops}
+          nowMs={clock}
         />
 
         <div className="grid gap-6 xl:grid-cols-[420px_minmax(0,1fr)]">
@@ -794,13 +1258,13 @@ export default function Dashboard() {
               <table className="min-w-full divide-y divide-line text-left text-sm">
                 <thead className="bg-[#0d1628] text-xs uppercase tracking-wider text-slate-400">
                   <tr>
-                    <th className="px-4 py-3">Time</th>
+                    <th className="hidden px-4 py-3 sm:table-cell">Time</th>
                     <th className="px-4 py-3">Signal</th>
                     <th className="px-4 py-3">AI Decision</th>
-                    <th className="px-4 py-3">AI Reasoning</th>
+                    <th className="hidden px-4 py-3 lg:table-cell">AI Reasoning</th>
                     <th className="px-4 py-3">Symbol</th>
-                    <th className="px-4 py-3">Entry</th>
-                    <th className="px-4 py-3">SL / TP</th>
+                    <th className="hidden px-4 py-3 md:table-cell">Entry</th>
+                    <th className="hidden px-4 py-3 md:table-cell">SL / TP</th>
                     <th className="px-4 py-3">Execution</th>
                   </tr>
                 </thead>
@@ -820,7 +1284,8 @@ export default function Dashboard() {
             </div>
 
             <p className="mt-3 text-[11px] text-slate-500">
-              Last sync: {lastSync ? lastSync.toLocaleTimeString() : "—"} · Server time: {payload?.server_time ? fmtTime(payload.server_time) : "—"}
+              Last poll: {lastSync ? fmtAge(lastSync.getTime(), clock) : "—"} · Server time:{" "}
+              {payload?.server_time ? fmtTime(payload.server_time) : "—"}
             </p>
           </section>
         </div>
@@ -1014,7 +1479,7 @@ function SignalRowView({ signal, trades }: { signal: SignalRow; trades: TradeRow
 
   return (
     <tr className="align-top hover:bg-white/[0.02]">
-      <td className="whitespace-nowrap px-4 py-3 text-slate-300">
+      <td className="hidden whitespace-nowrap px-4 py-3 text-slate-300 sm:table-cell">
         <div>{fmtTime(signal.created_at)}</div>
         <div className="mt-1 text-[11px] text-slate-500">#{signal.id}</div>
       </td>
@@ -1030,14 +1495,16 @@ function SignalRowView({ signal, trades }: { signal: SignalRow; trades: TradeRow
           <div className="mt-1 text-[11px] text-slate-500">conf {fmtNum(Number(signal.confidence_score), 0)}</div>
         )}
       </td>
-      <td className="max-w-[320px] px-4 py-3">
+      <td className="hidden max-w-[320px] px-4 py-3 lg:table-cell">
         <p className="line-clamp-4 text-xs leading-5 text-slate-300" title={signal.ai_reason || ""}>
           {signal.ai_reason || "—"}
         </p>
       </td>
       <td className="whitespace-nowrap px-4 py-3 font-semibold text-white">{symbol}</td>
-      <td className="whitespace-nowrap px-4 py-3 text-slate-200">{fmtNum(numOrNull(entry), 5)}</td>
-      <td className="whitespace-nowrap px-4 py-3 text-slate-200">
+      <td className="hidden whitespace-nowrap px-4 py-3 text-slate-200 md:table-cell">
+        {fmtNum(numOrNull(entry), 5)}
+      </td>
+      <td className="hidden whitespace-nowrap px-4 py-3 text-slate-200 md:table-cell">
         <span className="text-rose-300">{fmtNum(numOrNull(sl), 5)}</span>
         <span className="text-slate-500"> / </span>
         <span className="text-emerald-300">{fmtNum(numOrNull(tp), 5)}</span>
@@ -1104,14 +1571,20 @@ function TerminalStatePanel({
   positions,
   orders,
   history,
+  ops,
+  nowMs,
 }: {
   levels: SymbolLevelsRow[];
   positions: PositionRow[];
   orders: OrderRow[];
   history: HistoryRow[];
+  ops: SymbolOps[];
+  nowMs: number;
 }) {
   const [tab, setTab] = useState<TerminalTab>("levels");
   const [symbol, setSymbol] = useState("ALL");
+
+  const opBySymbol = useMemo(() => new Map(ops.map((o) => [o.symbol, o])), [ops]);
 
   const symbols = useMemo(() => {
     const set = new Set<string>();
@@ -1141,7 +1614,7 @@ function TerminalStatePanel({
   ];
 
   return (
-    <section className="panel p-6">
+    <section className="panel p-4 sm:p-6">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
@@ -1152,7 +1625,7 @@ function TerminalStatePanel({
             Pivot levels, open positions, pending orders and recent closed deals reported by the MT5 EA.
           </p>
         </div>
-        <div className="w-full max-w-[200px]">
+        <div className="w-full sm:w-auto sm:max-w-[220px]">
           <select className="input" value={symbol} onChange={(e) => setSymbol(e.target.value)}>
             <option value="ALL">All symbols</option>
             {symbols.map((s) => (
@@ -1189,66 +1662,171 @@ function TerminalStatePanel({
         ))}
       </div>
 
-      <div className="overflow-x-auto rounded-xl border border-line">
-        {tab === "levels" && (
-          <table className="min-w-full divide-y divide-line text-left text-sm">
-            <thead className="bg-[#0d1628] text-xs uppercase tracking-wider text-slate-400">
-              <tr>
-                <th className="px-4 py-3">Symbol</th>
-                <th className="px-4 py-3">TF</th>
-                <th className="px-4 py-3 text-sky-300">R3</th>
-                <th className="px-4 py-3 text-sky-300">R2</th>
-                <th className="px-4 py-3 text-sky-300">R1</th>
-                <th className="px-4 py-3 text-amber-300">PP</th>
-                <th className="px-4 py-3 text-emerald-300">S1</th>
-                <th className="px-4 py-3 text-emerald-300">S2</th>
-                <th className="px-4 py-3 text-emerald-300">S3</th>
-                <th className="px-4 py-3">Buffer</th>
-                <th className="px-4 py-3">Updated</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line/70">
-              {viewLevels.length === 0 && <EmptyRow colSpan={11} />}
-              {viewLevels.map((r) => (
-                <tr key={r.symbol} className="hover:bg-white/[0.02]">
-                  <td className="whitespace-nowrap px-4 py-3 font-semibold text-white">{r.symbol}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-slate-300">{r.pivot_timeframe || "—"}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-sky-200">{levelFmt(r.r3)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-sky-200">{levelFmt(r.r2)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-sky-200">{levelFmt(r.r1)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 font-bold text-amber-200">{levelFmt(r.pp)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-emerald-200">{levelFmt(r.s1)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-emerald-200">{levelFmt(r.s2)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-emerald-200">{levelFmt(r.s3)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-slate-200">{levelFmt(r.buffer)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-[11px] text-slate-500">{fmtTime(r.updated_at)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
+      {tab === "levels" && (
+        <>
+          {/* Mobile / small-screen cards: keep PP and key targets scannable. */}
+          <div className="space-y-2 md:hidden">
+            {viewLevels.length === 0 && (
+              <div className="rounded-xl border border-dashed border-line bg-[#0c1526] p-6 text-center text-sm text-slate-500">
+                No data reported yet.
+              </div>
+            )}
+            {viewLevels.map((r) => {
+              const op = opBySymbol.get(r.symbol);
+              return (
+                <div key={r.symbol} className="rounded-xl border border-line bg-[#0c1526] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-sm font-bold text-white">{r.symbol}</span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {op?.bias && <Badge value={op.bias} />}
+                      <Badge value={(op?.state ?? "idle").toUpperCase()} />
+                    </div>
+                  </div>
 
-        {tab === "positions" && (
+                  <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-1.5">
+                      <p className="text-[10px] uppercase tracking-wider text-emerald-300/80">S1</p>
+                      <p className="truncate text-sm font-semibold text-emerald-200">{levelFmt(r.s1)}</p>
+                    </div>
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5">
+                      <p className="text-[10px] uppercase tracking-wider text-amber-300/80">PP</p>
+                      <p className="truncate text-sm font-bold text-amber-200">{levelFmt(r.pp)}</p>
+                    </div>
+                    <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 px-2 py-1.5">
+                      <p className="text-[10px] uppercase tracking-wider text-sky-300/80">R1</p>
+                      <p className="truncate text-sm font-semibold text-sky-200">{levelFmt(r.r1)}</p>
+                    </div>
+                  </div>
+
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                    <span>
+                      <span className="text-slate-400">Bias</span> {op?.bias ?? "—"}
+                      {op?.distance !== null && op?.distance !== undefined && (
+                        <>
+                          <span className="text-slate-600"> · </span>
+                          <span className="text-slate-400">{fmtSigned(op.distance, 5)}</span>{" "}
+                          {relationLabel(op.distance)}
+                        </>
+                      )}
+                    </span>
+                    <span className="whitespace-nowrap">
+                      Updated {fmtAge(parseDbTime(r.updated_at), nowMs)}
+                    </span>
+                  </div>
+
+                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-slate-600">
+                    <span>R2 {levelFmt(r.r2)}</span>
+                    <span>R3 {levelFmt(r.r3)}</span>
+                    <span>S2 {levelFmt(r.s2)}</span>
+                    <span>S3 {levelFmt(r.s3)}</span>
+                    <span>TF {r.pivot_timeframe || "—"}</span>
+                    <span>Buf {levelFmt(r.buffer)}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Tablet / desktop table: secondary levels collapse as width shrinks. */}
+          <div className="hidden overflow-x-auto rounded-xl border border-line md:block">
+            <table className="min-w-full divide-y divide-line text-left text-sm">
+              <thead className="bg-[#0d1628] text-xs uppercase tracking-wider text-slate-400">
+                <tr>
+                  <th className="px-4 py-3">Symbol</th>
+                  <th className="hidden px-4 py-3 2xl:table-cell">TF</th>
+                  <th className="hidden px-4 py-3 text-sky-300 xl:table-cell">R3</th>
+                  <th className="hidden px-4 py-3 text-sky-300 lg:table-cell">R2</th>
+                  <th className="px-4 py-3 text-sky-300">R1</th>
+                  <th className="px-4 py-3 text-amber-300">PP</th>
+                  <th className="px-4 py-3 text-emerald-300">S1</th>
+                  <th className="hidden px-4 py-3 text-emerald-300 lg:table-cell">S2</th>
+                  <th className="hidden px-4 py-3 text-emerald-300 xl:table-cell">S3</th>
+                  <th className="hidden px-4 py-3 2xl:table-cell">Buffer</th>
+                  <th className="px-4 py-3">Bias</th>
+                  <th className="px-4 py-3">State</th>
+                  <th className="hidden px-4 py-3 sm:table-cell">Updated</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line/70">
+                {viewLevels.length === 0 && <EmptyRow colSpan={13} />}
+                {viewLevels.map((r) => {
+                  const op = opBySymbol.get(r.symbol);
+                  return (
+                    <tr key={r.symbol} className="hover:bg-white/[0.02]">
+                      <td className="whitespace-nowrap px-4 py-3 font-semibold text-white">{r.symbol}</td>
+                      <td className="hidden whitespace-nowrap px-4 py-3 text-slate-300 2xl:table-cell">
+                        {r.pivot_timeframe || "—"}
+                      </td>
+                      <td className="hidden whitespace-nowrap px-4 py-3 text-sky-200 xl:table-cell">
+                        {levelFmt(r.r3)}
+                      </td>
+                      <td className="hidden whitespace-nowrap px-4 py-3 text-sky-200 lg:table-cell">
+                        {levelFmt(r.r2)}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 text-sky-200">{levelFmt(r.r1)}</td>
+                      <td className="whitespace-nowrap px-4 py-3 font-bold text-amber-200">{levelFmt(r.pp)}</td>
+                      <td className="whitespace-nowrap px-4 py-3 text-emerald-200">{levelFmt(r.s1)}</td>
+                      <td className="hidden whitespace-nowrap px-4 py-3 text-emerald-200 lg:table-cell">
+                        {levelFmt(r.s2)}
+                      </td>
+                      <td className="hidden whitespace-nowrap px-4 py-3 text-emerald-200 xl:table-cell">
+                        {levelFmt(r.s3)}
+                      </td>
+                      <td className="hidden whitespace-nowrap px-4 py-3 text-slate-200 2xl:table-cell">
+                        {levelFmt(r.buffer)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-col gap-1">
+                          {op?.bias ? (
+                            <Badge value={op.bias} />
+                          ) : (
+                            <span className="text-slate-500">—</span>
+                          )}
+                          {op?.distance !== null && op?.distance !== undefined && (
+                            <span className="whitespace-nowrap text-[10px] text-slate-500">
+                              {fmtSigned(op.distance, 5)} {relationLabel(op.distance)}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge value={(op?.state ?? "idle").toUpperCase()} />
+                      </td>
+                      <td className="hidden whitespace-nowrap px-4 py-3 text-[11px] text-slate-500 sm:table-cell">
+                        {fmtAge(parseDbTime(r.updated_at), nowMs)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {tab !== "levels" && (
+        <div className="overflow-x-auto rounded-xl border border-line">
+          {tab === "positions" && (
           <table className="min-w-full divide-y divide-line text-left text-sm">
             <thead className="bg-[#0d1628] text-xs uppercase tracking-wider text-slate-400">
               <tr>
-                <th className="px-4 py-3">Ticket</th>
+                <th className="hidden px-4 py-3 xl:table-cell">Ticket</th>
                 <th className="px-4 py-3">Symbol</th>
                 <th className="px-4 py-3">Side</th>
                 <th className="px-4 py-3">Lot</th>
                 <th className="px-4 py-3">Entry</th>
-                <th className="px-4 py-3">SL</th>
-                <th className="px-4 py-3">TP</th>
+                <th className="hidden px-4 py-3 lg:table-cell">SL</th>
+                <th className="hidden px-4 py-3 lg:table-cell">TP</th>
                 <th className="px-4 py-3">Current</th>
                 <th className="px-4 py-3">P/L</th>
-                <th className="px-4 py-3">Opened</th>
+                <th className="hidden px-4 py-3 sm:table-cell">Opened</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line/70">
               {viewPositions.length === 0 && <EmptyRow colSpan={10} />}
               {viewPositions.map((r) => (
                 <tr key={r.ticket} className="hover:bg-white/[0.02]">
-                  <td className="whitespace-nowrap px-4 py-3 text-slate-300">
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-slate-300 xl:table-cell">
                     <div>{r.ticket}</div>
                     {r.master_ticket && (
                       <div className="mt-1 text-[11px] text-slate-500">master {r.master_ticket}</div>
@@ -1260,13 +1838,19 @@ function TerminalStatePanel({
                   </td>
                   <td className="whitespace-nowrap px-4 py-3 text-slate-200">{fmtNum(r.lot, 2)}</td>
                   <td className="whitespace-nowrap px-4 py-3 text-slate-200">{levelFmt(r.entry)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-rose-300">{levelFmt(r.sl)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-emerald-300">{levelFmt(r.tp)}</td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-rose-300 lg:table-cell">
+                    {levelFmt(r.sl)}
+                  </td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-emerald-300 lg:table-cell">
+                    {levelFmt(r.tp)}
+                  </td>
                   <td className="whitespace-nowrap px-4 py-3 text-slate-200">{levelFmt(r.price_current)}</td>
                   <td className={`whitespace-nowrap px-4 py-3 font-semibold ${profitClass(r.profit)}`}>
                     {fmtNum(r.profit, 2)}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-3 text-[11px] text-slate-500">{fmtTime(r.opened_at)}</td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-[11px] text-slate-500 sm:table-cell">
+                    {fmtTime(r.opened_at)}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -1277,30 +1861,40 @@ function TerminalStatePanel({
           <table className="min-w-full divide-y divide-line text-left text-sm">
             <thead className="bg-[#0d1628] text-xs uppercase tracking-wider text-slate-400">
               <tr>
-                <th className="px-4 py-3">Ticket</th>
+                <th className="hidden px-4 py-3 xl:table-cell">Ticket</th>
                 <th className="px-4 py-3">Symbol</th>
                 <th className="px-4 py-3">Type</th>
-                <th className="px-4 py-3">Lot</th>
+                <th className="hidden px-4 py-3 md:table-cell">Lot</th>
                 <th className="px-4 py-3">Price</th>
-                <th className="px-4 py-3">SL</th>
-                <th className="px-4 py-3">TP</th>
-                <th className="px-4 py-3">Placed</th>
+                <th className="hidden px-4 py-3 lg:table-cell">SL</th>
+                <th className="hidden px-4 py-3 lg:table-cell">TP</th>
+                <th className="hidden px-4 py-3 sm:table-cell">Placed</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line/70">
               {viewOrders.length === 0 && <EmptyRow colSpan={8} />}
               {viewOrders.map((r) => (
                 <tr key={r.ticket} className="hover:bg-white/[0.02]">
-                  <td className="whitespace-nowrap px-4 py-3 text-slate-300">{r.ticket}</td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-slate-300 xl:table-cell">
+                    {r.ticket}
+                  </td>
                   <td className="whitespace-nowrap px-4 py-3 font-semibold text-white">{r.symbol}</td>
                   <td className="whitespace-nowrap px-4 py-3">
                     <Badge value={r.type || "ORDER"} />
                   </td>
-                  <td className="whitespace-nowrap px-4 py-3 text-slate-200">{fmtNum(r.lot, 2)}</td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-slate-200 md:table-cell">
+                    {fmtNum(r.lot, 2)}
+                  </td>
                   <td className="whitespace-nowrap px-4 py-3 text-slate-200">{levelFmt(r.price_open)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-rose-300">{levelFmt(r.sl)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-emerald-300">{levelFmt(r.tp)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-[11px] text-slate-500">{fmtTime(r.placed_at)}</td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-rose-300 lg:table-cell">
+                    {levelFmt(r.sl)}
+                  </td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-emerald-300 lg:table-cell">
+                    {levelFmt(r.tp)}
+                  </td>
+                  <td className="hidden whitespace-nowrap px-4 py-3 text-[11px] text-slate-500 sm:table-cell">
+                    {fmtTime(r.placed_at)}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -1311,13 +1905,13 @@ function TerminalStatePanel({
           <table className="min-w-full divide-y divide-line text-left text-sm">
             <thead className="bg-[#0d1628] text-xs uppercase tracking-wider text-slate-400">
               <tr>
-                <th className="px-4 py-3">Deal</th>
+                <th className="hidden px-4 py-3 lg:table-cell">Deal</th>
                 <th className="px-4 py-3">Symbol</th>
                 <th className="px-4 py-3">Side</th>
-                <th className="px-4 py-3">Lot</th>
-                <th className="px-4 py-3">Price</th>
+                <th className="hidden px-4 py-3 md:table-cell">Lot</th>
+                <th className="hidden px-4 py-3 md:table-cell">Price</th>
                 <th className="px-4 py-3">Net P/L</th>
-                <th className="px-4 py-3">Closed</th>
+                <th className="hidden px-4 py-3 sm:table-cell">Closed</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line/70">
@@ -1326,7 +1920,7 @@ function TerminalStatePanel({
                 const net = (r.profit ?? 0) + (r.swap ?? 0) + (r.commission ?? 0);
                 return (
                   <tr key={r.deal_ticket} className="hover:bg-white/[0.02]">
-                    <td className="whitespace-nowrap px-4 py-3 text-slate-300">
+                    <td className="hidden whitespace-nowrap px-4 py-3 text-slate-300 lg:table-cell">
                       <div>{r.deal_ticket}</div>
                       {r.position_ticket && (
                         <div className="mt-1 text-[11px] text-slate-500">pos {r.position_ticket}</div>
@@ -1336,19 +1930,26 @@ function TerminalStatePanel({
                     <td className={`whitespace-nowrap px-4 py-3 font-bold ${sideClass(r.action)}`}>
                       {r.action || "—"}
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-slate-200">{fmtNum(r.lot, 2)}</td>
-                    <td className="whitespace-nowrap px-4 py-3 text-slate-200">{levelFmt(r.price)}</td>
+                    <td className="hidden whitespace-nowrap px-4 py-3 text-slate-200 md:table-cell">
+                      {fmtNum(r.lot, 2)}
+                    </td>
+                    <td className="hidden whitespace-nowrap px-4 py-3 text-slate-200 md:table-cell">
+                      {levelFmt(r.price)}
+                    </td>
                     <td className={`whitespace-nowrap px-4 py-3 font-semibold ${profitClass(net)}`}>
                       {fmtNum(net, 2)}
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-[11px] text-slate-500">{fmtTime(r.closed_at)}</td>
+                    <td className="hidden whitespace-nowrap px-4 py-3 text-[11px] text-slate-500 sm:table-cell">
+                      {fmtTime(r.closed_at)}
+                    </td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
         )}
-      </div>
+        </div>
+      )}
     </section>
   );
 }
